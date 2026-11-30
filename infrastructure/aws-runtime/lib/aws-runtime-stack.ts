@@ -56,6 +56,11 @@ export interface AwsRuntimeConfig {
   modelFactoryAutoPublishRepoPrefixes?: string;
   /** Comma-separated repositories whose delivery tasks may auto-merge (issue #20). */
   deliveryAutoMergeRepositories?: string;
+  /**
+   * Optional explicit account-wide host compute budget ceiling in USD micros.
+   * When omitted, the host's total compute budget equals the sum of registered projects' budgets.
+   */
+  computeBudgetCapMicros?: string;
   accountId: string;
   region: string;
   allowedRegions?: string[];
@@ -690,7 +695,7 @@ export class AwsRuntimeStack extends Stack {
         HIVEMIND_AGENT_CREDENTIAL_PURPOSES: 'spot-placement-read,project-inputs-upload,project-artifacts-read,model-inputs-upload,model-artifacts-read',
         HIVEMIND_ARTIFACTS_KMS_KEY_ARN: artifactKey.keyArn,
         HIVEMIND_MF_ALLOWED_REGIONS: 'ap-northeast-2,us-east-2,us-east-1,us-west-2,ap-northeast-1',
-        HIVEMIND_MF_BUDGET_CAP_MICROS: '500000000',
+        ...(cfg.computeBudgetCapMicros ? { HIVEMIND_COMPUTE_BUDGET_CAP_MICROS: cfg.computeBudgetCapMicros } : {}),
         ...(cfg.modelFactoryStorage === 'aurora-dsql' ? { HIVEMIND_MF_STORAGE: 'aurora-dsql' } : {}),
         ...(cfg.deliveryStorage === 'aurora-dsql' ? { HIVEMIND_DELIVERY_STORAGE: 'aurora-dsql' } : {}),
         ...(cfg.spokesJson ? { HIVEMIND_AWS_SPOKES_JSON: cfg.spokesJson } : {}),

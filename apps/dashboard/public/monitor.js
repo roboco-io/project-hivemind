@@ -17,6 +17,27 @@
   };
 
   const PROJECT_STATUS = { active: '활성', paused: '일시정지', archived: '보관' };
+  const DASHBOARD_HEALTH_LABEL = {
+    healthy: '정상',
+    degraded: '성능 저하',
+    attention: '확인 필요',
+    critical: '위험',
+    idle: '유휴',
+  };
+  const DASHBOARD_HEALTH_TONE = {
+    healthy: 'pill tone-success',
+    degraded: 'pill tone-attention',
+    attention: 'pill tone-attention',
+    critical: 'pill tone-danger',
+    idle: 'pill',
+  };
+  const DASHBOARD_TONE_CLASS = {
+    neutral: '',
+    success: 'tone-success',
+    running: 'tone-running',
+    attention: 'tone-attention',
+    danger: 'tone-danger',
+  };
   const AUTONOMY_MODE_LABEL = {
     minimal_human: '사람 개입 최소화',
     balanced: '균형 정책',
@@ -123,9 +144,10 @@
     activeTab: 'overview',
     projectFilter: 'all',
     projectsStatusFilter: 'all',
+    projectDashTab: {},
     theme: 'dark',
     density: 'comfortable',
-    pollIntervalMs: 15000,
+    pollIntervalMs: 60000,
     autoRefresh: true,
     notificationsEnabled: false,
     seenAlertsInitialized: false,
@@ -315,7 +337,7 @@
         JSON.stringify({
           theme: state.theme,
           density: state.density,
-          pollIntervalMs: state.autoRefresh ? state.pollIntervalMs || 15000 : 0,
+          pollIntervalMs: state.autoRefresh ? state.pollIntervalMs || 60000 : 0,
           notificationsEnabled: state.notificationsEnabled,
         }),
       );
@@ -460,7 +482,7 @@
       globalBudgetCapMicros: cap,
       totalReservedMicros: 0,
       totalSettledMicros: 0,
-      remainingBudgetMicros: Math.min(cap, base.remainingBudgetMicros),
+      remainingBudgetMicros: cap,
       activeReservations: 0,
       settledJobs: 0,
       byProject: {},
@@ -735,6 +757,17 @@
 
       if (p.description) card.append(el('p', safeText(p.description, 200), 'help'));
 
+      if (p.dashboard && p.dashboard.headline) {
+        const dashRow = el('div', undefined, 'project-cap-row');
+        const hCls = DASHBOARD_HEALTH_TONE[p.dashboard.health] || 'pill';
+        const hLbl = DASHBOARD_HEALTH_LABEL[p.dashboard.health] || p.dashboard.health;
+        dashRow.append(
+          el('span', '내부 현황: ' + hLbl, hCls),
+          el('span', safeText(p.dashboard.headline, 100), 'quiet'),
+        );
+        card.append(dashRow);
+      }
+
       const caps = el('div', undefined, 'project-cap-row');
       if (p.approvalPolicy?.autonomyMode) {
         const modeTone =
@@ -787,6 +820,705 @@
       card.append(foot);
       grid.append(card);
     }
+  }
+
+  // ---------- PROJECT INTERNAL DASHBOARD (Flexible Declarative v1) ----------
+  const DASH_SVG_NS = 'http://www.w3.org/2000/svg';
+  const DASH_SERIES_COLORS = {
+    success: '#22c55e',
+    running: '#38bdf8',
+    attention: '#f59e0b',
+    danger: '#ef4444',
+    neutral: '#a78bfa',
+  };
+  const DASH_SERIES_PALETTE = ['#38bdf8', '#22c55e', '#f59e0b', '#a78bfa', '#f472b6'];
+  const STAGE_STATUS_LABEL = {
+    done: '✓ 완료',
+    active: '● 진행 중',
+    pending: '○ 대기',
+    failed: '✕ 실패',
+    skipped: '— 건너뜀',
+  };
+
+  function dashSvg(tag, attrs) {
+    const node = document.createElementNS(DASH_SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+      }
+    }
+    return node;
+  }
+
+  function isSafeHttpsUrl(raw) {
+    if (typeof raw !== 'string') return false;
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === 'https:' && Boolean(parsed.hostname) && !parsed.username && !parsed.password;
+    } catch {
+      return false;
+    }
+  }
+
+  function isDashboardStale(dash) {
+    if (!dash || !dash.reportedAt) return false;
+    const ms = Date.parse(dash.reportedAt);
+    if (!Number.isFinite(ms)) return false;
+    const ttlSec = typeof dash.ttlSeconds === 'number' && dash.ttlSeconds > 0 ? dash.ttlSeconds : 3600;
+    return Date.now() - ms > ttlSec * 1000;
+  }
+
+  function buildSparklineSvg(values, tone) {
+    const w = 140;
+    const h = 26;
+    const pad = 3;
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const span = max - min || 1;
+    const color = DASH_SERIES_COLORS[tone] || DASH_SERIES_COLORS.running;
+    const pts = values.map((v, i) => {
+      const x = pad + (i / Math.max(1, values.length - 1)) * (w - pad * 2);
+      const y = h - pad - ((v - min) / span) * (h - pad * 2);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    });
+    const svg = dashSvg('svg', { viewBox: '0 0 ' + w + ' ' + h, class: 'project-dash-sparkline', role: 'img', 'aria-label': '지표 추이 스파크라인' });
+    svg.append(dashSvg('polyline', { fill: 'none', stroke: color, 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', points: pts.join(' ') }));
+    return svg;
+  }
+
+  function buildChartSectionBody(section) {
+    const wrap = el('div', undefined, 'project-dash-chart-wrap');
+    const seriesList = Array.isArray(section.series) ? section.series : [];
+    if (!seriesList.length) {
+      wrap.append(el('p', '표시할 차트 시리즈가 없습니다.', 'empty'));
+      return wrap;
+    }
+    const allPoints = seriesList.flatMap((s) => s.points || []);
+    if (!allPoints.length) {
+      wrap.append(el('p', '표시할 데이터 포인트가 없습니다.', 'empty'));
+      return wrap;
+    }
+
+    const xLabels = [];
+    for (const ser of seriesList) {
+      for (const pt of ser.points || []) {
+        if (!xLabels.includes(pt.x)) xLabels.push(pt.x);
+      }
+    }
+    const rawYs = allPoints.map((p) => p.y);
+    const minVal = typeof section.yMin === 'number' ? section.yMin : Math.min(...rawYs, section.chartType === 'bar' ? 0 : Math.min(...rawYs));
+    const maxVal = typeof section.yMax === 'number' ? section.yMax : Math.max(...rawYs);
+    const ySpan = maxVal - minVal || 1;
+    const yUnit = section.yUnit ? safeText(section.yUnit, 16) : '';
+
+    const W = 520;
+    const H = 190;
+    const padL = 48;
+    const padR = 16;
+    const padT = 14;
+    const padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const svg = dashSvg('svg', {
+      viewBox: '0 0 ' + W + ' ' + H,
+      class: 'project-dash-chart-svg',
+      role: 'img',
+      'aria-label': safeText(section.title, 100),
+    });
+
+    // Grid lines & Y-axis ticks (3 levels)
+    for (let i = 0; i <= 2; i += 1) {
+      const ratio = i / 2;
+      const yPos = padT + plotH * (1 - ratio);
+      const val = minVal + ySpan * ratio;
+      svg.append(dashSvg('line', { x1: padL, y1: yPos.toFixed(1), x2: W - padR, y2: yPos.toFixed(1), stroke: 'rgba(148,163,184,0.22)', 'stroke-width': '1' }));
+      const tick = dashSvg('text', { x: padL - 6, y: (yPos + 4).toFixed(1), 'text-anchor': 'end', fill: '#94a3b8', 'font-size': '10' });
+      tick.textContent = (Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(1)) + yUnit;
+      svg.append(tick);
+    }
+
+    const xCount = xLabels.length;
+    if (section.chartType === 'bar') {
+      const groupW = plotW / Math.max(1, xCount);
+      const barW = Math.max(6, Math.min(28, (groupW * 0.72) / Math.max(1, seriesList.length)));
+      const totalBarsW = barW * seriesList.length;
+      seriesList.forEach((ser, si) => {
+        const color = DASH_SERIES_COLORS[ser.tone] || DASH_SERIES_PALETTE[si % DASH_SERIES_PALETTE.length];
+        const map = new Map((ser.points || []).map((p) => [p.x, p.y]));
+        xLabels.forEach((xl, xi) => {
+          if (!map.has(xl)) return;
+          const v = map.get(xl);
+          const norm = Math.max(0, Math.min(1, (v - minVal) / ySpan));
+          const barH = Math.max(2, norm * plotH);
+          const x = padL + xi * groupW + (groupW - totalBarsW) / 2 + si * barW;
+          const y = padT + plotH - barH;
+          svg.append(dashSvg('rect', { x: x.toFixed(1), y: y.toFixed(1), width: Math.max(2, barW - 2).toFixed(1), height: barH.toFixed(1), rx: '2', fill: color }));
+        });
+      });
+    } else {
+      // line or area
+      seriesList.forEach((ser, si) => {
+        const color = DASH_SERIES_COLORS[ser.tone] || DASH_SERIES_PALETTE[si % DASH_SERIES_PALETTE.length];
+        const map = new Map((ser.points || []).map((p) => [p.x, p.y]));
+        const coords = [];
+        xLabels.forEach((xl, xi) => {
+          if (!map.has(xl)) return;
+          const v = map.get(xl);
+          const x = xCount === 1 ? padL + plotW / 2 : padL + (xi / (xCount - 1)) * plotW;
+          const y = padT + plotH - ((v - minVal) / ySpan) * plotH;
+          coords.push({ x, y, v, xl });
+        });
+        if (!coords.length) return;
+        const ptsStr = coords.map((c) => c.x.toFixed(1) + ',' + c.y.toFixed(1)).join(' ');
+        if (section.chartType === 'area' && coords.length >= 2) {
+          const areaPts =
+            coords[0].x.toFixed(1) + ',' + (padT + plotH).toFixed(1) + ' ' +
+            ptsStr + ' ' +
+            coords[coords.length - 1].x.toFixed(1) + ',' + (padT + plotH).toFixed(1);
+          svg.append(dashSvg('polygon', { points: areaPts, fill: color, 'fill-opacity': '0.16' }));
+        }
+        if (coords.length >= 2) {
+          svg.append(dashSvg('polyline', { fill: 'none', stroke: color, 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', points: ptsStr }));
+        }
+        for (const c of coords) {
+          svg.append(dashSvg('circle', { cx: c.x.toFixed(1), cy: c.y.toFixed(1), r: '3.2', fill: color }));
+        }
+      });
+    }
+
+    // X-axis labels (up to 7 evenly sampled)
+    const step = Math.max(1, Math.ceil(xCount / 7));
+    for (let xi = 0; xi < xCount; xi += step) {
+      const xPos = section.chartType === 'bar'
+        ? padL + (xi + 0.5) * (plotW / Math.max(1, xCount))
+        : xCount === 1
+          ? padL + plotW / 2
+          : padL + (xi / (xCount - 1)) * plotW;
+      const lbl = dashSvg('text', { x: xPos.toFixed(1), y: String(H - 8), 'text-anchor': 'middle', fill: '#94a3b8', 'font-size': '10' });
+      lbl.textContent = safeText(xLabels[xi], 14);
+      svg.append(lbl);
+    }
+
+    wrap.append(svg);
+
+    const legend = el('div', undefined, 'project-dash-chart-legend');
+    seriesList.forEach((ser, si) => {
+      const color = DASH_SERIES_COLORS[ser.tone] || DASH_SERIES_PALETTE[si % DASH_SERIES_PALETTE.length];
+      const item = el('span', undefined, 'project-dash-legend-item');
+      const dot = el('i', undefined, 'project-dash-legend-dot');
+      dot.style.background = color;
+      const last = ser.points && ser.points.length ? ser.points[ser.points.length - 1] : null;
+      item.append(dot, el('span', safeText(ser.name, 64) + (last ? ' (' + last.y + yUnit + ')' : '')));
+      legend.append(item);
+    });
+    wrap.append(legend);
+    return wrap;
+  }
+
+  function buildSafeMarkdownBody(content) {
+    const wrap = el('div', undefined, 'project-dash-md');
+    const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.trim().startsWith('```')) {
+        const buf = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          buf.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        wrap.append(el('pre', safeText(buf.join('\n'), 4000), 'mono'));
+      } else if (/^#{1,4}\s+/.test(line.trim())) {
+        wrap.append(el('h5', safeText(line.trim().replace(/^#{1,4}\s+/, ''), 160)));
+        i += 1;
+      } else if (/^[-*]\s+/.test(line.trim())) {
+        const ul = el('ul');
+        while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+          ul.append(el('li', safeText(lines[i].trim().replace(/^[-*]\s+/, ''), 400)));
+          i += 1;
+        }
+        wrap.append(ul);
+      } else if (line.trim().startsWith('>')) {
+        const quoteLines = [];
+        while (i < lines.length && lines[i].trim().startsWith('>')) {
+          quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+          i += 1;
+        }
+        wrap.append(el('blockquote', safeText(quoteLines.join(' '), 800)));
+      } else if (!line.trim()) {
+        i += 1;
+      } else {
+        const para = [];
+        while (
+          i < lines.length &&
+          lines[i].trim() &&
+          !lines[i].trim().startsWith('```') &&
+          !/^#{1,4}\s+/.test(lines[i].trim()) &&
+          !/^[-*]\s+/.test(lines[i].trim()) &&
+          !lines[i].trim().startsWith('>')
+        ) {
+          para.push(lines[i].trim());
+          i += 1;
+        }
+        wrap.append(el('p', safeText(para.join(' '), 1200)));
+      }
+    }
+    return wrap;
+  }
+
+  function buildProjectDashboardGuide(projectId) {
+    const pid = safeText(projectId || '<project-id>', 48);
+    const wrap = el('div');
+    wrap.append(
+      el(
+        'p',
+        '프로젝트가 차트(line/bar/area)·파이프라인·칸반 보드·마크다운 노트·로그·테이블·진행률·타임라인·경고·KPI 스파크라인과 서브 탭(tab)/폭(span: full|half)을 자유롭게 조합해 JSON으로 게시하면 HIVEMIND HUD가 XSS 안전하게(textContent·SVG 전용) 렌더링합니다.',
+        'help',
+      ),
+      el(
+        'p',
+        '엔드포인트: PUT /api/projects/me/dashboard (프로젝트 토큰) · PUT /api/projects/' +
+          pid +
+          '/dashboard (운영자) · MCP: hivemind_project_report_dashboard · 스키마: GET /api/projects/dashboard-schema',
+        'help mono',
+      ),
+    );
+    const example = {
+      schemaVersion: 1,
+      headline: 'SFT-v4 학습 완료 · 독립 검증 통과 (74.2%)',
+      summary: '자유 조합 위젯(chart · pipeline · board · markdown · log · table · progress · key_value · timeline · alerts)을 최대 16개까지 배치할 수 있습니다.',
+      health: 'healthy',
+      phase: '자율 루프 #14 · 공개 대기',
+      source: pid + '-loop',
+      ttlSeconds: 3600,
+      metrics: [
+        { id: 'score', label: '핵심 벤치마크', value: '74.2%', delta: '+2.1%p', badge: 'BEST', tone: 'success', sparkline: [68.4, 69.8, 70.5, 72.1, 74.2] },
+      ],
+      sections: [
+        {
+          kind: 'pipeline',
+          id: 'stages',
+          title: '워크플로 단계',
+          tab: '개요',
+          span: 'full',
+          stages: [
+            { label: '데이터 정제', status: 'done', metric: '42K' },
+            { label: 'GPU 학습', status: 'done', metric: '2.4K steps' },
+            { label: '독립 검증', status: 'active', detail: '6/6 진행 중' },
+          ],
+        },
+        {
+          kind: 'chart',
+          id: 'trend',
+          title: '회차별 벤치마크 추이',
+          tab: '개요',
+          span: 'half',
+          chartType: 'line',
+          yUnit: '%',
+          series: [{ name: 'MMLU-Pro', tone: 'success', points: [{ x: 'r12', y: 70.5 }, { x: 'r13', y: 72.1 }, { x: 'r14', y: 74.2 }] }],
+        },
+        {
+          kind: 'board',
+          id: 'hypotheses',
+          title: '가설 · 작업 보드',
+          tab: '실험',
+          span: 'full',
+          columns: [{ title: '완료', tone: 'success', cards: [{ title: '필터링 개선', badges: ['+2.1%p'] }] }],
+        },
+        {
+          kind: 'markdown',
+          id: 'notes',
+          title: '에이전트 분석 노트',
+          tab: '실험',
+          span: 'half',
+          content: '### 핵심 발견\n- 저품질 샘플 제거 후 정확도 상승',
+        },
+        {
+          kind: 'log',
+          id: 'logs',
+          title: '최근 실행 로그',
+          tab: '로그',
+          span: 'full',
+          lines: [{ at: '12:41:02', level: 'info', text: 'eval suite passed (6/6)' }],
+        },
+      ],
+      links: [{ label: '외부 대시보드', url: 'https://huggingface.co/roboco-io' }],
+    };
+    wrap.append(el('pre', JSON.stringify(example, null, 2), 'mono'));
+    return wrap;
+  }
+
+  function buildProjectDashboardSection(section) {
+    const fullDefault = section.kind === 'pipeline' || section.kind === 'board' || section.kind === 'log';
+    const isFull = section.span === 'full' || (section.span !== 'half' && fullDefault);
+    const box = el('section', undefined, 'project-dash-section' + (isFull ? ' span-full' : ''));
+    box.append(el('h4', safeText(section.title, 100)));
+    if (section.description) box.append(el('p', safeText(section.description, 240), 'help'));
+
+    if (section.kind === 'key_value') {
+      const dl = el('dl', undefined, 'repository-facts');
+      for (const item of section.items || []) {
+        const row = el('div');
+        row.append(el('dt', safeText(item.label, 80)), el('dd', safeText(item.value, 240), DASHBOARD_TONE_CLASS[item.tone] || undefined));
+        dl.append(row);
+      }
+      box.append(dl);
+    } else if (section.kind === 'progress') {
+      const list = el('div', undefined, 'project-dash-progress-list');
+      for (const item of section.items || []) {
+        const row = el('div', undefined, 'project-dash-progress-row');
+        const pct = item.total > 0 ? Math.min(100, Math.max(0, (item.current / item.total) * 100)) : 0;
+        const head = el('div', undefined, 'project-dash-progress-head');
+        const unit = item.unit ? ' ' + safeText(item.unit, 24) : '';
+        head.append(
+          el('strong', safeText(item.label, 100)),
+          el('span', String(item.current) + ' / ' + String(item.total) + unit + ' (' + pct.toFixed(0) + '%)', 'quiet mono'),
+        );
+        const track = el('div', undefined, 'breakdown-track');
+        const fill = el('div', undefined, 'breakdown-fill ' + (item.tone === 'success' ? 'settled' : 'reserved'));
+        fill.style.width = pct.toFixed(1) + '%';
+        track.append(fill);
+        row.append(head, track);
+        if (item.detail) row.append(el('p', safeText(item.detail, 200), 'help'));
+        list.append(row);
+      }
+      box.append(list);
+    } else if (section.kind === 'table') {
+      const scroll = el('div', undefined, 'table-scroll');
+      const table = el('table', undefined, 'data-table');
+      const thead = el('thead');
+      const trHead = el('tr');
+      for (const col of section.columns || []) trHead.append(el('th', safeText(col, 64)));
+      thead.append(trHead);
+      const tbody = el('tbody');
+      if (!section.rows || !section.rows.length) {
+        const tr = el('tr');
+        const td = el('td', '표시할 행이 없습니다.', 'empty-cell');
+        td.colSpan = Math.max(1, (section.columns || []).length);
+        tr.append(td);
+        tbody.append(tr);
+      } else {
+        for (const r of section.rows) {
+          const tr = el('tr');
+          for (const cell of r) tr.append(el('td', safeText(cell, 200)));
+          tbody.append(tr);
+        }
+      }
+      table.append(thead, tbody);
+      scroll.append(table);
+      box.append(scroll);
+    } else if (section.kind === 'timeline') {
+      const list = el('div', undefined, 'project-dash-timeline');
+      for (const item of section.items || []) {
+        const row = el('div', undefined, 'project-dash-timeline-item');
+        const when = Date.parse(item.at) ? formatDate(item.at) : safeText(item.at, 48);
+        row.append(el('span', when, 'quiet mono'));
+        const content = el('div');
+        content.append(el('strong', safeText(item.title, 140)));
+        if (item.detail) content.append(el('p', safeText(item.detail, 240), 'help'));
+        row.append(content);
+        list.append(row);
+      }
+      box.append(list);
+    } else if (section.kind === 'alerts') {
+      const list = el('div', undefined, 'project-dash-alerts');
+      for (const item of section.items || []) {
+        const sev = item.severity === 'error' ? 'sev-error' : item.severity === 'warning' ? 'sev-warning' : 'sev-info';
+        const row = el('div', undefined, 'project-dash-alert ' + sev);
+        row.append(el('strong', safeText(item.title, 140)));
+        if (item.detail) row.append(el('span', safeText(item.detail, 300), 'help'));
+        list.append(row);
+      }
+      box.append(list);
+    } else if (section.kind === 'chart') {
+      box.append(buildChartSectionBody(section));
+    } else if (section.kind === 'pipeline') {
+      const grid = el('div', undefined, 'project-dash-pipeline');
+      for (const st of section.stages || []) {
+        const stCls = 'stage-' + (STAGE_STATUS_LABEL[st.status] ? st.status : 'pending');
+        const cell = el('div', undefined, 'project-dash-stage ' + stCls);
+        cell.append(
+          el('span', STAGE_STATUS_LABEL[st.status] || safeText(st.status, 24), 'quiet'),
+          el('strong', safeText(st.label, 80)),
+        );
+        if (st.metric) cell.append(el('span', safeText(st.metric, 48), 'mono'));
+        if (st.detail) cell.append(el('span', safeText(st.detail, 160), 'help'));
+        grid.append(cell);
+      }
+      box.append(grid);
+    } else if (section.kind === 'board') {
+      const board = el('div', undefined, 'project-dash-board');
+      for (const col of section.columns || []) {
+        const colBox = el('div', undefined, 'project-dash-board-col');
+        const head = el('div', undefined, 'project-dash-board-colhead');
+        head.append(el('strong', safeText(col.title, 64)), el('span', String((col.cards || []).length), 'pill'));
+        colBox.append(head);
+        if (!col.cards || !col.cards.length) {
+          colBox.append(el('p', '항목 없음', 'help'));
+        } else {
+          for (const cd of col.cards) {
+            const tCls = DASHBOARD_TONE_CLASS[cd.tone] || '';
+            const cardEl = el('div', undefined, 'project-dash-board-card' + (tCls ? ' ' + tCls : ''));
+            cardEl.append(el('strong', safeText(cd.title, 120)));
+            if (cd.subtitle) cardEl.append(el('span', safeText(cd.subtitle, 80), 'quiet mono'));
+            if (cd.detail) cardEl.append(el('span', safeText(cd.detail, 240), 'help'));
+            if (Array.isArray(cd.badges) && cd.badges.length) {
+              const row = el('div', undefined, 'project-cap-row');
+              for (const b of cd.badges) row.append(el('span', safeText(b, 32), 'cap-chip'));
+              cardEl.append(row);
+            }
+            colBox.append(cardEl);
+          }
+        }
+        board.append(colBox);
+      }
+      box.append(board);
+    } else if (section.kind === 'markdown') {
+      box.append(buildSafeMarkdownBody(section.content));
+    } else if (section.kind === 'log') {
+      const logBox = el('div', undefined, 'project-dash-log');
+      if (!section.lines || !section.lines.length) {
+        logBox.append(el('span', '표시할 로그가 없습니다.', 'quiet'));
+      } else {
+        for (const ln of section.lines) {
+          const lvl = ln.level || 'info';
+          const row = el('div', undefined, 'project-dash-log-line lvl-' + lvl);
+          row.append(
+            el('span', ln.at ? safeText(ln.at, 40) : '', 'quiet'),
+            el('span', '[' + safeText(lvl.toUpperCase(), 8) + ']'),
+            el('span', safeText(ln.text, 300)),
+          );
+          logBox.append(row);
+        }
+      }
+      box.append(logBox);
+    }
+    return box;
+  }
+
+  function buildProjectDashboardView(project, opts) {
+    const compact = Boolean(opts && opts.compact);
+    const allowClear = Boolean(opts && opts.allowClear);
+    const dash = project.dashboard;
+    const card = el('article', undefined, 'project-dash-card');
+
+    const head = el('div', undefined, 'project-dash-head');
+    const titleBox = el('div');
+    titleBox.append(
+      el('strong', safeText(project.name, 80)),
+      el('span', ' · ' + safeText(project.id, 48), 'quiet mono'),
+    );
+
+    const badges = el('div', undefined, 'project-dash-badges');
+    if (dash) {
+      badges.append(
+        el('span', DASHBOARD_HEALTH_LABEL[dash.health] || dash.health, DASHBOARD_HEALTH_TONE[dash.health] || 'pill'),
+      );
+      if (dash.phase) badges.append(el('span', safeText(dash.phase, 64), 'pill tone-running'));
+      if (isDashboardStale(dash)) badges.append(el('span', '만료됨 (갱신 필요)', 'pill tone-attention'));
+    } else {
+      badges.append(el('span', '보고 없음', 'pill'));
+    }
+    head.append(titleBox, badges);
+    card.append(head);
+
+    if (!dash) {
+      card.append(
+        el(
+          'p',
+          '이 프로젝트는 아직 내부 현황 대시보드를 보고하지 않았습니다. 프로젝트 에이전트가 PUT /api/projects/me/dashboard 또는 MCP hivemind_project_report_dashboard로 현황을 게시하면 여기에 실시간 표시됩니다.',
+          'help',
+        ),
+      );
+      if (!compact) {
+        const details = el('details');
+        details.append(el('summary', '연동 요청 예시 보기'), buildProjectDashboardGuide(project.id));
+        card.append(details);
+      } else {
+        const foot = el('div', undefined, 'inbox-card-foot');
+        foot.append(el('span', '인터페이스: PUT /api/projects/' + safeText(project.id, 48) + '/dashboard', 'quiet mono'));
+        const openBtn = el('button', '프로젝트 보기', 'secondary compact-btn');
+        openBtn.type = 'button';
+        openBtn.addEventListener('click', () => {
+          state.projectFilter = project.id;
+          renderAll();
+        });
+        foot.append(openBtn);
+        card.append(foot);
+      }
+      return card;
+    }
+
+    card.append(el('h3', safeText(dash.headline, 160), 'project-dash-headline'));
+    if (dash.summary) card.append(el('p', safeText(dash.summary, 600), 'help'));
+
+    const metrics = Array.isArray(dash.metrics) ? (compact ? dash.metrics.slice(0, 4) : dash.metrics) : [];
+    if (metrics.length) {
+      const mGrid = el('div', undefined, 'project-dash-metrics');
+      for (const m of metrics) {
+        const toneCls = DASHBOARD_TONE_CLASS[m.tone] || '';
+        const mCard = el('div', undefined, 'project-dash-metric' + (toneCls ? ' ' + toneCls : ''));
+        const topRow = el('div', undefined, 'project-dash-metric-valrow');
+        topRow.append(el('span', safeText(m.label, 80), 'project-dash-metric-label'));
+        if (m.badge) topRow.append(el('span', safeText(m.badge, 40), 'cap-chip'));
+        mCard.append(topRow);
+        const valRow = el('div', undefined, 'project-dash-metric-valrow');
+        valRow.append(el('strong', safeText(m.value, 80), 'project-dash-metric-value'));
+        if (m.delta) valRow.append(el('span', safeText(m.delta, 48), 'project-dash-metric-delta'));
+        mCard.append(valRow);
+        if (Array.isArray(m.sparkline) && m.sparkline.length >= 2) {
+          mCard.append(buildSparklineSvg(m.sparkline, m.tone));
+        }
+        if (m.detail) mCard.append(el('span', safeText(m.detail, 200), 'help'));
+        mGrid.append(mCard);
+      }
+      card.append(mGrid);
+    }
+
+    if (!compact && Array.isArray(dash.sections) && dash.sections.length) {
+      // Optional dynamic sub-tabs when project declares `section.tab`
+      const tabNames = [];
+      for (const sec of dash.sections) {
+        if (sec.tab && !tabNames.includes(sec.tab)) tabNames.push(sec.tab);
+      }
+      let activeSubTab = 'all';
+      if (tabNames.length > 1) {
+        const savedTab = state.projectDashTab[project.id];
+        activeSubTab = savedTab && (savedTab === 'all' || tabNames.includes(savedTab)) ? savedTab : 'all';
+        const tabBar = el('div', undefined, 'project-dash-tabs');
+        const makeTabBtn = (label, key) => {
+          const btn = el('button', label, 'filter-btn' + (activeSubTab === key ? ' active' : ''));
+          btn.type = 'button';
+          btn.addEventListener('click', () => {
+            state.projectDashTab[project.id] = key;
+            renderOverviewProjectDashboards();
+            if (state.drawer.open && state.drawer.kind === 'project') renderDrawer();
+          });
+          return btn;
+        };
+        tabBar.append(makeTabBtn('전체 (' + dash.sections.length + ')', 'all'));
+        for (const tn of tabNames) {
+          const cnt = dash.sections.filter((s) => s.tab === tn).length;
+          tabBar.append(makeTabBtn(safeText(tn, 40) + ' (' + cnt + ')', tn));
+        }
+        card.append(tabBar);
+      }
+
+      const visibleSections =
+        activeSubTab === 'all' ? dash.sections : dash.sections.filter((s) => s.tab === activeSubTab);
+      const secGrid = el('div', undefined, 'project-dash-sections');
+      for (const sec of visibleSections) {
+        secGrid.append(buildProjectDashboardSection(sec));
+      }
+      card.append(secGrid);
+    }
+
+    if (Array.isArray(dash.links) && dash.links.length) {
+      const linksWrap = el('div', undefined, 'project-dash-links');
+      for (const link of dash.links) {
+        if (!isSafeHttpsUrl(link.url)) continue;
+        const a = el('a', safeText(link.label, 64) + ' ↗', 'project-dash-link');
+        a.href = link.url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        linksWrap.append(a);
+      }
+      if (linksWrap.children.length) card.append(linksWrap);
+    }
+
+    const foot = el('div', undefined, 'inbox-card-foot');
+    const metaParts = [];
+    if (dash.reportedAt) metaParts.push('최근 보고 ' + formatElapsedSince(dash.reportedAt) + ' 전 (' + formatDate(dash.reportedAt) + ')');
+    if (dash.source) metaParts.push('소스 ' + safeText(dash.source, 64));
+    if (dash.reportedBy) metaParts.push('보고자 ' + safeText(dash.reportedBy, 64));
+    if (compact && Array.isArray(dash.sections) && dash.sections.length) {
+      metaParts.push('위젯 ' + dash.sections.length + '개');
+    }
+    foot.append(el('span', metaParts.join(' · '), 'quiet'));
+
+    const actions = el('div', undefined, 'toolbar-actions');
+    if (compact) {
+      const focusBtn = el('button', '전체 대시보드 열기', 'secondary compact-btn');
+      focusBtn.type = 'button';
+      focusBtn.addEventListener('click', () => {
+        state.projectFilter = project.id;
+        renderAll();
+      });
+      actions.append(focusBtn);
+    }
+    if (allowClear) {
+      const clearBtn = el('button', '보고 초기화', 'secondary compact-btn');
+      clearBtn.type = 'button';
+      clearBtn.disabled = state.busy;
+      clearBtn.addEventListener('click', () =>
+        runMutation(
+          () => monitorApi('/api/projects/' + encodeURIComponent(project.id) + '/dashboard', {}, 15000, 'DELETE'),
+          '프로젝트 내부 현황 대시보드를 초기화했습니다.',
+        ),
+      );
+      actions.append(clearBtn);
+    }
+    if (actions.children.length) foot.append(actions);
+    card.append(foot);
+    return card;
+  }
+
+  function renderOverviewProjectDashboards() {
+    const body = byId('overview-project-dashboards-body');
+    const meta = byId('overview-project-dashboards-meta');
+    const guide = byId('project-dashboard-guide');
+    if (!body) return;
+    body.replaceChildren();
+
+    if (guide && !guide.hidden) {
+      guide.replaceChildren(
+        buildProjectDashboardGuide(state.projectFilter !== 'all' ? state.projectFilter : state.projects.list[0]?.id),
+      );
+    }
+
+    const projects = state.projects.list || [];
+    if (!projects.length) {
+      if (meta) meta.textContent = '등록된 프로젝트 없음';
+      body.append(el('p', '호스트 프로젝트가 등록되면 각 프로젝트의 내부 현황 대시보드가 이곳에 표시됩니다.', 'empty'));
+      return;
+    }
+
+    if (state.projectFilter !== 'all') {
+      const proj = projects.find((p) => p.id === state.projectFilter);
+      if (!proj) {
+        if (meta) meta.textContent = '선택한 프로젝트 없음';
+        body.append(el('p', '선택한 프로젝트 정보를 찾을 수 없습니다.', 'empty'));
+        return;
+      }
+      if (meta) {
+        meta.textContent = proj.dashboard
+          ? (DASHBOARD_HEALTH_LABEL[proj.dashboard.health] || proj.dashboard.health) +
+            ' · 보고 ' +
+            formatElapsedSince(proj.dashboard.reportedAt) +
+            ' 전'
+          : '보고 대기';
+      }
+      body.append(buildProjectDashboardView(proj, { compact: false, allowClear: true }));
+      return;
+    }
+
+    const reportedCount = projects.filter((p) => Boolean(p.dashboard)).length;
+    if (meta) meta.textContent = reportedCount + ' / ' + projects.length + ' 프로젝트 보고됨';
+
+    // When only 1 project exists on the host and it has a dashboard, render the full dashboard directly!
+    if (projects.length === 1 && projects[0].dashboard) {
+      body.append(buildProjectDashboardView(projects[0], { compact: false, allowClear: true }));
+      return;
+    }
+
+    const grid = el('div', undefined, 'project-dash-summary-grid');
+    for (const p of projects) {
+      grid.append(buildProjectDashboardView(p, { compact: true, allowClear: false }));
+    }
+    body.append(grid);
   }
 
   // ---------- LIVE STRIP ----------
@@ -1303,7 +2035,12 @@
       const settledPct = cap > 0 ? Math.min(100, (settled / cap) * 100) : 0;
       const reservedPct = cap > 0 ? Math.min(Math.max(0, 100 - settledPct), (reserved / cap) * 100) : 0;
 
-      const capLabel = state.projectFilter === 'all' ? '중앙 상한 ' : '프로젝트 상한 ';
+      const capLabel =
+        state.projectFilter === 'all'
+          ? state.projects.list.length > 0
+            ? '프로젝트 예산 합계 '
+            : '중앙 상한 '
+          : '프로젝트 상한 ';
       byId('kpi-compute-remaining').textContent = formatUsd(remaining);
       byId('kpi-compute-cap-detail').textContent = capLabel + formatUsd(cap) + ' · 사용률 ' + pct.toFixed(1) + '%';
       byId('kpi-compute-committed').textContent = formatUsd(committed);
@@ -1367,6 +2104,8 @@
 
     byId('overview-collab-summary').textContent = '총 ' + sessions.length + '개 세션 · 활성 ' + collabActive + '개';
     renderStatusBadges(byId('overview-collab-badges'), countByStatus(sessions), COLLAB_STATUS);
+
+    renderOverviewProjectDashboards();
 
     renderLiveStrip();
     renderInbox();
@@ -1851,6 +2590,8 @@
       add('허용 저장소', (project.delivery?.repositories || []).join(', ') || '미지정', true);
       add('S3 네임스페이스', (project.compute?.s3ArtifactPrefixes || []).join(', ') || '-', true);
       bodyEl.append(facts);
+      bodyEl.append(el('h3', '프로젝트 내부 현황 대시보드'));
+      bodyEl.append(buildProjectDashboardView(project, { compact: false, allowClear: true }));
       bodyEl.append(buildApprovalPolicyBox(project, true));
 
       const projDecisions = visibleApprovalDecisions().filter((d) => d.projectId === project.id);
@@ -2942,7 +3683,7 @@
   });
   byId('monitor-poll-toggle')?.addEventListener('click', () => {
     state.autoRefresh = !state.autoRefresh;
-    if (state.autoRefresh && !state.pollIntervalMs) state.pollIntervalMs = 15000;
+    if (state.autoRefresh && !state.pollIntervalMs) state.pollIntervalMs = 60000;
     saveUiPrefs();
     applyUiPrefs();
     reschedulePolling();
@@ -3195,6 +3936,17 @@
       },
       '공유 게시판에 운영자 메시지를 게시했습니다.',
     );
+  });
+
+  byId('toggle-project-dashboard-guide')?.addEventListener('click', () => {
+    const guide = byId('project-dashboard-guide');
+    if (!guide) return;
+    guide.hidden = !guide.hidden;
+    if (!guide.hidden) {
+      guide.replaceChildren(
+        buildProjectDashboardGuide(state.projectFilter !== 'all' ? state.projectFilter : state.projects.list[0]?.id),
+      );
+    }
   });
 
   // Keyboard shortcuts

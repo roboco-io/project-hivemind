@@ -21,13 +21,14 @@ Model Factory(예: `silicon-model-factory`) 역시 HIVEMIND 위에서 실행되�
 - **프로젝트 전용 에이전트 토큰(`hmproj_...`)**: 발급 시 원문 1회 반환(`Cache-Control: no-store`), 저장소에는 SHA-256 해시만 보관하고 `timingSafeEqual`로 검증한다.
 - **교차 프로젝트 격리**: 프로젝트 토큰은 자기 `projectId`의 작업·세션·트리거만 조회·생성할 수 있다. 타 프로젝트 ID를 지정하면 `403`, 타 프로젝트 자원 조회는 존재 여부 추측을 막기 위해 `404`를 반환한다. 프로젝트 상태를 `paused`로 바꾸면 토큰 인증과 신규 실행이 즉시 차단된다.
 - **범위 제한 AWS 자격 증명(`POST /api/agent-credentials`)**: 프로젝트용 목적 `project-inputs-upload`, `project-artifacts-read`를 추가하고, 호스트 카탈로그와 프로젝트 정책의 교집합(S3 접두사 `projects/<projectId>/...`, 허용 리전, 허용 목적)만 발급한다.
+- **프로젝트 내부 현황 대시보드 인터페이스 (`PUT /api/projects/me/dashboard`, `hivemind_project_report_dashboard`)**: 각 프로젝트가 임의 HTML/JS를 주입하지 않고 플렉서블 선언적 `v1` JSON 스키마(`headline`, `health`, `phase`, KPI `metrics`+`sparkline`, 10종 자유 조합 위젯 `sections[chart|pipeline|board|markdown|log|progress|table|key_value|timeline|alerts]` + 서브 탭 `tab` + 폭 `span`, `https://` 전용 `links`, 최대 64KB)로 내부 현황을 보고하면 중앙 `ProjectStore`가 검증·영속화하고 HIVEMIND HUD가 `textContent`와 순수 SVG(`createElementNS`)만으로 안전하게 렌더링한다.
 
-### 2. 2단계 예산 원장(Two-Tier Hard Budget Ledger)
+### 2. 프로젝트별 예산 원장 및 선택적 호스트 전역 천장
 
-중앙 `ComputeStore`가 트랜잭션 안에서 두 한도를 동시에 강제한다.
+중앙 `ComputeStore`가 트랜잭션 안에서 프로젝트별 예산을 독립적으로 강제한다.
 
-1. **프로젝트별 한도**: `budget.computeBudgetCapMicros`(프로젝트 누적 예약+정산 상한)와 `budget.maxSingleJobCostMicros`(단일 작업 상한). 한 프로젝트가 예산을 소진해도 다른 프로젝트의 할당량은 영향받지 않는다.
-2. **호스트 전역 천장**: 모든 프로젝트의 예약+정산 합계는 Control Plane 전역 상한(`globalBudgetCapMicros`)을 넘을 수 없다.
+1. **프로젝트별 한도 (기본 기준)**: `budget.computeBudgetCapMicros`(프로젝트 누적 예약+정산 상한)와 `budget.maxSingleJobCostMicros`(단일 작업 상한). 한 프로젝트가 예산을 소진해도 다른 프로젝트의 할당량은 영향받지 않으며, 호스트 전체 예산 합계는 등록된 프로젝트들의 `computeBudgetCapMicros` 합으로 집계된다.
+2. **선택적 호스트 전역 천장**: 운영자가 `HIVEMIND_COMPUTE_BUDGET_CAP_MICROS`(또는 `globalBudgetCapMicros`)를 명시적으로 설정한 경우에만 모든 프로젝트의 예약+정산 합계를 해당 계정 단위 상한으로 추가 제한한다.
 
 ### 3. Model Factory → 범용 컴퓨팅(Universal Compute) 전면 리팩터링
 

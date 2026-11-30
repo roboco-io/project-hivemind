@@ -145,7 +145,9 @@ test('the MCP agent profile exposes no release, delivery write, collaboration or
     'hivemind_compute_wake',
     'hivemind_delivery_get',
     'hivemind_delivery_list',
+    'hivemind_project_get_dashboard',
     'hivemind_project_me',
+    'hivemind_project_report_dashboard',
     'hivemind_status',
   ]);
   const status = (await client.callTool({ name: 'hivemind_status', arguments: {} })) as { structuredContent: Record<string, unknown> };

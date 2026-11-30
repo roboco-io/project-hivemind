@@ -482,7 +482,13 @@ export interface ComputeApprovalBudgetContext {
 
 export interface ComputeStoreOptions {
   now?: () => number;
-  globalBudgetCapMicros?: number;
+  /**
+   * Optional explicit host-wide budget ceiling in USD micros.
+   * When omitted (undefined or null), the host's effective total budget cap is the sum of
+   * registered projects' `computeBudgetCapMicros` (falling back to DEFAULT_GLOBAL_BUDGET_CAP_MICROS
+   * only when no projects exist).
+   */
+  globalBudgetCapMicros?: number | null;
   /** Host-level Hugging Face repository prefixes where `autoPublish` is allowed. Default: none. */
   autoPublishRepoPrefixes?: readonly string[];
 }
@@ -490,17 +496,21 @@ export interface ComputeStoreOptions {
 export class ComputeStore {
   private readonly repository: ComputeRepository;
   private readonly now: () => number;
-  private readonly globalBudgetCapMicros: number;
+  private readonly explicitGlobalBudgetCapMicros: number | null;
   private readonly autoPublishRepoPrefixes: readonly string[];
   private activeTx: ComputeTxState | null = null;
 
   constructor(storage: string | ComputeRepository = ':memory:', options: ComputeStoreOptions = {}) {
     this.now = options.now ?? Date.now;
-    this.globalBudgetCapMicros = options.globalBudgetCapMicros ?? DEFAULT_GLOBAL_BUDGET_CAP_MICROS;
-    this.autoPublishRepoPrefixes = [...(options.autoPublishRepoPrefixes ?? [])];
-    if (!Number.isSafeInteger(this.globalBudgetCapMicros) || this.globalBudgetCapMicros < 1) {
-      throw new DomainError('Invalid globalBudgetCapMicros', 400);
+    if (options.globalBudgetCapMicros !== undefined && options.globalBudgetCapMicros !== null) {
+      if (!Number.isSafeInteger(options.globalBudgetCapMicros) || options.globalBudgetCapMicros < 1) {
+        throw new DomainError('Invalid globalBudgetCapMicros', 400);
+      }
+      this.explicitGlobalBudgetCapMicros = options.globalBudgetCapMicros;
+    } else {
+      this.explicitGlobalBudgetCapMicros = null;
     }
+    this.autoPublishRepoPrefixes = [...(options.autoPublishRepoPrefixes ?? [])];
     this.repository = typeof storage === 'string' ? new SqliteComputeRepository(storage) : storage;
   }
 
@@ -584,14 +594,27 @@ export class ComputeStore {
       projectBuckets.set(job.projectId, bucket);
     }
 
-    const globalRemaining = Math.max(0, this.globalBudgetCapMicros - (globalReservedMicros + globalSettledMicros));
+    const projectCapEntries = Object.entries(options.projectBudgetCaps ?? {});
+    const effectiveGlobalCap =
+      this.explicitGlobalBudgetCapMicros !== null
+        ? this.explicitGlobalBudgetCapMicros
+        : projectCapEntries.length > 0
+          ? projectCapEntries.reduce((sum, [, cap]) => sum + cap, 0)
+          : DEFAULT_GLOBAL_BUDGET_CAP_MICROS;
+
+    const globalRemaining = Math.max(0, effectiveGlobalCap - (globalReservedMicros + globalSettledMicros));
     const byProject: Record<string, ProjectComputeLedgerSummary> = {};
     const projectIds = new Set([...projectBuckets.keys(), ...Object.keys(options.projectBudgetCaps ?? {})]);
     for (const pid of projectIds) {
       const bucket = projectBuckets.get(pid) ?? { reserved: 0, settled: 0, active: 0, settledCount: 0 };
       const cap = options.projectBudgetCaps?.[pid] ?? null;
       const projectCommitted = bucket.reserved + bucket.settled;
-      const projectRemaining = cap === null ? globalRemaining : Math.min(globalRemaining, Math.max(0, cap - projectCommitted));
+      const projectRemaining =
+        cap === null
+          ? globalRemaining
+          : this.explicitGlobalBudgetCapMicros !== null
+            ? Math.min(globalRemaining, Math.max(0, cap - projectCommitted))
+            : Math.max(0, cap - projectCommitted);
       byProject[pid] = {
         projectId: pid,
         budgetCapMicros: cap,
@@ -619,20 +642,23 @@ export class ComputeStore {
     }));
 
     if (options.projectId) {
+      const explicitCap = options.projectBudgetCaps?.[options.projectId];
       const summary = byProject[options.projectId] ?? {
         projectId: options.projectId,
-        budgetCapMicros: options.projectBudgetCaps?.[options.projectId] ?? null,
+        budgetCapMicros: explicitCap ?? null,
         totalReservedMicros: 0,
         totalSettledMicros: 0,
         remainingBudgetMicros:
-          options.projectBudgetCaps?.[options.projectId] !== undefined
-            ? Math.min(globalRemaining, options.projectBudgetCaps[options.projectId]!)
+          explicitCap !== undefined
+            ? this.explicitGlobalBudgetCapMicros !== null
+              ? Math.min(globalRemaining, explicitCap)
+              : explicitCap
             : globalRemaining,
         activeReservations: 0,
         settledJobs: 0,
       };
       return {
-        globalBudgetCapMicros: summary.budgetCapMicros ?? this.globalBudgetCapMicros,
+        globalBudgetCapMicros: summary.budgetCapMicros ?? effectiveGlobalCap,
         totalReservedMicros: summary.totalReservedMicros,
         totalSettledMicros: summary.totalSettledMicros,
         remainingBudgetMicros: summary.remainingBudgetMicros,
@@ -644,7 +670,7 @@ export class ComputeStore {
     }
 
     return {
-      globalBudgetCapMicros: this.globalBudgetCapMicros,
+      globalBudgetCapMicros: effectiveGlobalCap,
       totalReservedMicros: globalReservedMicros,
       totalSettledMicros: globalSettledMicros,
       remainingBudgetMicros: globalRemaining,
@@ -844,13 +870,17 @@ export class ComputeStore {
         return { ok: false, error: new DomainError(message, 409) };
       }
 
-      // Hard two-tier budget reservation check (host global ceiling + per-project ceiling)
+      // Budget reservation check:
+      // 1) Explicit host-wide ceiling (when configured), or fallback global cap for unscoped legacy jobs.
+      // 2) Per-project ceiling (independent per project unless an explicit host ceiling is configured).
       const caps =
         budgetContext.projectBudgetCapMicros !== undefined
           ? { [job.projectId]: budgetContext.projectBudgetCapMicros }
           : undefined;
       const globalLedger = this.computeLedgerLocked({ projectBudgetCaps: caps });
-      if (job.compute.maxTotalCostMicros > globalLedger.remainingBudgetMicros) {
+      const enforceGlobalCeiling =
+        this.explicitGlobalBudgetCapMicros !== null || budgetContext.projectBudgetCapMicros === undefined;
+      if (enforceGlobalCeiling && job.compute.maxTotalCostMicros > globalLedger.remainingBudgetMicros) {
         const message = `Central cost cap exceeded: requested ${job.compute.maxTotalCostMicros} micros, remaining ${globalLedger.remainingBudgetMicros} micros (global cap ${globalLedger.globalBudgetCapMicros})`;
         job.diagnostics.push(message);
         this.save(job);

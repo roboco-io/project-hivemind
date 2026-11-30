@@ -520,6 +520,102 @@ test('two-tier budget ledger enforces per-project cap, single-job cap, and host 
   assert.equal(projBLedger.remainingBudgetMicros, 70_000);
 });
 
+test('without explicit host budget cap, total budget equals the sum of project budgets and enforces each project cap independently', async (t) => {
+  const app = buildApp({ operatorToken: OP, workerToken: WK });
+  t.after(() => app.close());
+
+  // Register a $1,000 project (exceeds legacy $500 default) and verify it is NOT clamped to $500.
+  await app.inject({
+    method: 'POST',
+    url: '/api/projects',
+    headers: opHeaders,
+    payload: {
+      id: 'smf',
+      name: 'Silicon Model Factory',
+      budget: { computeBudgetCapMicros: 1_000_000_000, maxSingleJobCostMicros: 800_000_000 },
+      delivery: { repositories: ['roboco-io/silicon-model-factory'] },
+      compute: { allowedRegions: ['us-east-2'], s3ArtifactPrefixes: ['projects/smf/'] },
+    },
+  });
+
+  const ledger1 = (await app.inject({ method: 'GET', url: '/api/compute/ledger', headers: opHeaders })).json();
+  assert.equal(ledger1.globalBudgetCapMicros, 1_000_000_000);
+  assert.equal(ledger1.remainingBudgetMicros, 1_000_000_000);
+  assert.equal(ledger1.byProject['smf'].budgetCapMicros, 1_000_000_000);
+  assert.equal(ledger1.byProject['smf'].remainingBudgetMicros, 1_000_000_000);
+
+  const smfLedger = (await app.inject({ method: 'GET', url: '/api/projects/smf/ledger', headers: opHeaders })).json();
+  assert.equal(smfLedger.globalBudgetCapMicros, 1_000_000_000);
+  assert.equal(smfLedger.remainingBudgetMicros, 1_000_000_000);
+
+  // Adding a second $250 project sums host total budget to $1,250.
+  await app.inject({
+    method: 'POST',
+    url: '/api/projects',
+    headers: opHeaders,
+    payload: {
+      id: 'lab-two',
+      name: 'Lab Two',
+      budget: { computeBudgetCapMicros: 250_000_000, maxSingleJobCostMicros: 100_000_000 },
+      delivery: { repositories: ['org/lab-two'] },
+      compute: { allowedRegions: ['us-east-2'], s3ArtifactPrefixes: ['projects/lab-two/'] },
+    },
+  });
+  const ledger2 = (await app.inject({ method: 'GET', url: '/api/compute/ledger', headers: opHeaders })).json();
+  assert.equal(ledger2.globalBudgetCapMicros, 1_250_000_000);
+  assert.equal(ledger2.remainingBudgetMicros, 1_250_000_000);
+
+  // Approving a $700 job in smf succeeds (not blocked by legacy $500 default); a second $400 job hits smf's $1,000 cap.
+  const j1Res = await app.inject({
+    method: 'POST',
+    url: '/api/compute/jobs',
+    headers: opHeaders,
+    payload: computePayload({
+      projectId: 'smf',
+      repository: 'roboco-io/silicon-model-factory',
+      compute: { ...computePayload().compute, maxTotalCostMicros: 700_000_000, s3ArtifactPrefix: 'projects/smf/wk-01/run-1' },
+    }),
+  });
+  assert.equal(j1Res.statusCode, 201);
+  const j1 = j1Res.json();
+  const approve1 = await app.inject({
+    method: 'POST',
+    url: `/api/compute/jobs/${j1.id}/approve`,
+    headers: opHeaders,
+    payload: { approvalFingerprint: j1.approvalFingerprint, reason: 'within $1000 smf cap' },
+  });
+  assert.equal(approve1.statusCode, 200);
+
+  const j2Res = await app.inject({
+    method: 'POST',
+    url: '/api/compute/jobs',
+    headers: opHeaders,
+    payload: computePayload({
+      projectId: 'smf',
+      repository: 'roboco-io/silicon-model-factory',
+      compute: { ...computePayload().compute, maxTotalCostMicros: 400_000_000, s3ArtifactPrefix: 'projects/smf/wk-01/run-2' },
+    }),
+  });
+  assert.equal(j2Res.statusCode, 201);
+  const j2 = j2Res.json();
+  const approve2 = await app.inject({
+    method: 'POST',
+    url: `/api/compute/jobs/${j2.id}/approve`,
+    headers: opHeaders,
+    payload: { approvalFingerprint: j2.approvalFingerprint, reason: 'exceeds $1000 smf cap' },
+  });
+  assert.equal(approve2.statusCode, 409);
+  assert.match(approve2.json().error, /Project 'smf' budget cap exceeded/);
+
+  // Monitor snapshot reflects $1,250 total cap, $700 reserved, $550 remaining, and lab-two retains its full $250.
+  const snap = (await app.inject({ method: 'GET', url: '/api/monitor/snapshot', headers: opHeaders })).json();
+  assert.equal(snap.compute.ledger.globalBudgetCapMicros, 1_250_000_000);
+  assert.equal(snap.compute.ledger.totalReservedMicros, 700_000_000);
+  assert.equal(snap.compute.ledger.remainingBudgetMicros, 550_000_000);
+  assert.equal(snap.compute.ledger.byProject['smf'].remainingBudgetMicros, 300_000_000);
+  assert.equal(snap.compute.ledger.byProject['lab-two'].remainingBudgetMicros, 250_000_000);
+});
+
 test('MCP project-agent profile exposes scoped tools and reads its own project manifest via hivemind_project_me', async (t) => {
   const app = buildApp({ operatorToken: OP, workerToken: WK });
   t.after(() => app.close());

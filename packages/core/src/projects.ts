@@ -14,6 +14,8 @@ import {
   type ProjectCapability,
   type ProjectComputePolicy,
   type ProjectCredentialPurpose,
+  type ProjectDashboardInput,
+  type ProjectDashboardReport,
   type ProjectDeliveryPolicy,
   type ProjectEvent,
   type ProjectPublicView,
@@ -28,6 +30,10 @@ import {
   normalizeApprovalPolicy,
   validateApprovalPolicy,
 } from './approval-policy.js';
+import {
+  normalizeProjectDashboardReport,
+  validateProjectDashboardReport,
+} from './project-dashboard.js';
 import { SqliteDocumentRepository, type DocumentRepository, type DocumentTxState } from './document-repository.js';
 import { DomainError, equalSecret, text } from './store.js';
 
@@ -80,7 +86,7 @@ export const PROJECT_TEMPLATE_PRESETS: Record<ProjectTemplateId, ProjectTemplate
       credentialPurposes: ['spot-placement-read', 'project-inputs-upload', 'project-artifacts-read'],
       maxLifetimeMs: 28_800_000, // 8h
     },
-    defaultTokenScopes: ['compute:read', 'compute:write', 'delivery:read', 'collab:read', 'collab:write', 'autonomy:read', 'credentials:issue', 'notifications:send'],
+    defaultTokenScopes: ['compute:read', 'compute:write', 'delivery:read', 'collab:read', 'collab:write', 'autonomy:read', 'credentials:issue', 'notifications:send', 'dashboard:write'],
   },
   'model-factory': {
     capabilities: ['delivery', 'compute', 'collab', 'autonomy_triggers', 'scoped_credentials', 'hf_release', 'notifications'],
@@ -102,7 +108,7 @@ export const PROJECT_TEMPLATE_PRESETS: Record<ProjectTemplateId, ProjectTemplate
       maxLifetimeMs: 86_400_000, // 24h
       includeLegacyModelsPrefix: true,
     },
-    defaultTokenScopes: ['compute:read', 'compute:write', 'delivery:read', 'collab:read', 'collab:write', 'autonomy:read', 'credentials:issue', 'notifications:send'],
+    defaultTokenScopes: ['compute:read', 'compute:write', 'delivery:read', 'collab:read', 'collab:write', 'autonomy:read', 'credentials:issue', 'notifications:send', 'dashboard:write'],
   },
   'sw-delivery': {
     capabilities: ['delivery', 'autonomy_triggers', 'notifications'],
@@ -123,7 +129,7 @@ export const PROJECT_TEMPLATE_PRESETS: Record<ProjectTemplateId, ProjectTemplate
       credentialPurposes: [],
       maxLifetimeMs: 14_400_000,
     },
-    defaultTokenScopes: ['delivery:read', 'autonomy:read', 'notifications:send'],
+    defaultTokenScopes: ['delivery:read', 'autonomy:read', 'notifications:send', 'dashboard:write'],
   },
   'research-collab': {
     capabilities: ['delivery', 'compute', 'collab', 'scoped_credentials', 'notifications'],
@@ -144,7 +150,7 @@ export const PROJECT_TEMPLATE_PRESETS: Record<ProjectTemplateId, ProjectTemplate
       credentialPurposes: ['spot-placement-read', 'project-inputs-upload', 'project-artifacts-read'],
       maxLifetimeMs: 28_800_000,
     },
-    defaultTokenScopes: ['compute:read', 'compute:write', 'delivery:read', 'collab:read', 'collab:write', 'credentials:issue', 'notifications:send'],
+    defaultTokenScopes: ['compute:read', 'compute:write', 'delivery:read', 'collab:read', 'collab:write', 'credentials:issue', 'notifications:send', 'dashboard:write'],
   },
 };
 
@@ -163,9 +169,11 @@ export function validateProjectId(raw: unknown): string {
 export function toProjectPublicView(record: ProjectRecord): ProjectPublicView {
   const cloned = structuredClone(record);
   const approvalPolicy = normalizeApprovalPolicy(cloned.approvalPolicy, cloned.template);
+  const dashboard = normalizeProjectDashboardReport(cloned.dashboard);
   return {
     ...cloned,
     approvalPolicy,
+    dashboard,
     tokens: record.tokens.map(({ tokenHash: _hash, ...rest }) => structuredClone(rest)),
   };
 }
@@ -454,7 +462,7 @@ export class ProjectStore {
       throw new DomainError('Invalid project payload', 400);
     }
     const id = validateProjectId(input.id);
-    if (id === DEFAULT_PROJECT_ID || id === 'me') {
+    if (id === DEFAULT_PROJECT_ID || id === 'me' || id === 'templates' || id === 'dashboard-schema') {
       throw new DomainError(`Project id '${id}' is reserved`, 400);
     }
     const template: ProjectTemplateId = input.template ?? 'generic';
@@ -506,6 +514,7 @@ export class ProjectStore {
         approvalPolicy,
         notificationChannel,
         extensions,
+        dashboard: null,
         tokens: [],
         createdAt: at,
         updatedAt: at,
@@ -626,6 +635,48 @@ export class ProjectStore {
         });
       }
       return toProjectPublicView(project);
+    });
+  }
+
+  /**
+   * Stores a validated declarative internal status dashboard reported by a project for HIVEMIND HUD rendering.
+   */
+  async reportDashboard(
+    projectId: string,
+    input: ProjectDashboardInput,
+    reportedBy: string,
+  ): Promise<ProjectDashboardReport> {
+    return this.tx(() => {
+      const project = this.load(projectId);
+      if (project.status === 'archived') {
+        throw new DomainError(`Cannot report dashboard for archived project '${projectId}'`, 409);
+      }
+      const report = validateProjectDashboardReport(input, {
+        reportedAt: this.timestamp(),
+        reportedBy,
+      });
+      project.dashboard = report;
+      this.save(project);
+      this.emit(projectId, 'project.dashboard_reported', {
+        headline: report.headline,
+        health: report.health,
+        phase: report.phase,
+        source: report.source,
+        metricCount: report.metrics.length,
+        sectionCount: report.sections.length,
+        reportedBy: report.reportedBy,
+      });
+      return structuredClone(report);
+    });
+  }
+
+  /** Clears a project's reported internal status dashboard. */
+  async clearDashboard(projectId: string, actor: string): Promise<void> {
+    await this.tx(() => {
+      const project = this.load(projectId);
+      project.dashboard = null;
+      this.save(project);
+      this.emit(projectId, 'project.dashboard_cleared', { actor });
     });
   }
 

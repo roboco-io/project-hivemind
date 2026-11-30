@@ -1,4 +1,7 @@
 import type { ProjectApprovalPolicy, ProjectApprovalPolicyPatch } from './approval-policy.js';
+import type { ProjectDashboardReport } from './project-dashboard.js';
+
+export type * from './project-dashboard.js';
 
 export const PROJECT_CAPABILITIES = [
   'delivery',
@@ -28,6 +31,7 @@ export const PROJECT_TOKEN_SCOPES = [
   'autonomy:read',
   'credentials:issue',
   'notifications:send',
+  'dashboard:write',
 ] as const;
 
 export type ProjectTokenScope = (typeof PROJECT_TOKEN_SCOPES)[number];
@@ -109,6 +113,8 @@ export interface ProjectRecord {
   notificationChannel: string | null;
   /** Non-secret project-defined extension metadata for future workload/runtime slots. */
   extensions: Record<string, string | number | boolean>;
+  /** Latest structured internal status dashboard reported by this project for HIVEMIND HUD rendering. */
+  dashboard: ProjectDashboardReport | null;
   tokens: ProjectAgentTokenRecord[];
   createdAt: string;
   updatedAt: string;

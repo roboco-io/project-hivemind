@@ -99,12 +99,12 @@
         <div class="hud-right">
           <label class="sr-only" for="monitor-poll-select">자동 갱신 주기</label>
           <select id="monitor-poll-select" class="hud-select" aria-label="자동 갱신 주기">
-            <option value="15000" selected>15초 자동갱신</option>
+            <option value="15000">15초 자동갱신</option>
             <option value="30000">30초 자동갱신</option>
-            <option value="60000">60초 자동갱신</option>
+            <option value="60000" selected>60초 자동갱신</option>
             <option value="0">자동갱신 일시정지</option>
           </select>
-          <button id="monitor-poll-toggle" type="button" class="secondary compact-btn" aria-pressed="true" title="자동 갱신 켜기/일시정지">자동 갱신 켜짐 (15초)</button>
+          <button id="monitor-poll-toggle" type="button" class="secondary compact-btn" aria-pressed="true" title="자동 갱신 켜기/일시정지">자동 갱신 켜짐 (60초)</button>
           <button id="monitor-refresh-now" type="button" class="secondary compact-btn" title="지금 새로고침 (r)">새로고침</button>
           <button id="monitor-notify-toggle" type="button" class="secondary compact-btn" aria-pressed="false" title="신규 승인 대기·실패 시 데스크톱 알림">알림 꺼짐</button>
           <button id="monitor-density-toggle" type="button" class="secondary compact-btn" aria-pressed="false" title="표시 밀도 전환">기본 밀도</button>
@@ -167,6 +167,24 @@
               <p id="kpi-compute-committed-detail" class="kpi-sub">정산 추정 $0.00 · 예약 상한 $0.00</p>
             </article>
           </div>
+
+          <!-- PROJECT INTERNAL DASHBOARD PANEL -->
+          <section id="overview-project-dashboards" class="monitor-card" aria-labelledby="overview-project-dashboards-title">
+            <div class="section-title wrap-title">
+              <div>
+                <p class="context">프로젝트 내부 현황 인터페이스 · Declarative v1</p>
+                <h2 id="overview-project-dashboards-title">프로젝트 내부 현황 대시보드</h2>
+              </div>
+              <div class="toolbar-actions">
+                <span id="overview-project-dashboards-meta" class="quiet">연동 대기</span>
+                <button id="toggle-project-dashboard-guide" type="button" class="secondary compact-btn">연동 스키마</button>
+              </div>
+            </div>
+            <div id="project-dashboard-guide" class="project-dash-guide" hidden></div>
+            <div id="overview-project-dashboards-body" class="project-dash-host">
+              <p class="empty">등록된 프로젝트의 내부 현황 보고서를 불러오는 중입니다.</p>
+            </div>
+          </section>
 
           <!-- APPROVAL INBOX PREVIEW -->
           <section id="overview-inbox-card" class="monitor-card" aria-labelledby="overview-inbox-title">

@@ -313,6 +313,7 @@ async function loadDashboardWithMonitor(options?: {
       delivery: { repositories: ['roboco-io/project-hivemind'], autoMergeRepositories: [], defaultBranchPrefix: 'agent/', defaultProtectedPaths: [], allowAgentAccess: false, allowedWebHosts: [] },
       compute: { allowedRegions: ['us-east-2'], s3ArtifactPrefixes: ['projects/default/', 'models/'], autoPublishHfRepoPrefixes: [], credentialPurposes: [], maxLifetimeMs: 86_400_000 },
       notificationChannel: null,
+      dashboard: null,
       tokens: [],
       createdAt: '2026-11-27T00:00:00Z',
       updatedAt: '2026-11-27T00:00:00Z',
@@ -336,6 +337,83 @@ async function loadDashboardWithMonitor(options?: {
         deliveryMerge: { mode: 'auto_within_policy', requireIndependentVerifier: true, requireCleanProtectedPaths: true },
       },
       notificationChannel: null,
+      dashboard: {
+        schemaVersion: 1,
+        headline: 'SMF SFT-v4 통과 <img src=x onerror=alert(1)>',
+        summary: 'MMLU-Pro 74.2% 달성',
+        health: 'healthy',
+        phase: '자율 루프 #14',
+        source: 'smf-loop',
+        ttlSeconds: 3600,
+        metrics: [
+          { id: 'score', label: '최고 벤치마크', value: '74.2%', delta: '+2.1%p', badge: 'BEST', tone: 'success', sparkline: [69.1, 72.0, 74.2] },
+        ],
+        sections: [
+          {
+            kind: 'pipeline',
+            id: 'stages',
+            title: '자율 루프 단계',
+            tab: '개요',
+            span: 'full',
+            stages: [
+              { label: '데이터 정제', status: 'done', metric: '42K' },
+              { label: 'GPU 학습', status: 'active', detail: '1800/2400' },
+            ],
+          },
+          {
+            kind: 'chart',
+            id: 'trend',
+            title: '벤치마크 추이',
+            tab: '개요',
+            span: 'half',
+            chartType: 'line',
+            yUnit: '%',
+            series: [{ name: 'MMLU-Pro', tone: 'success', points: [{ x: 'r12', y: 70.5 }, { x: 'r14', y: 74.2 }] }],
+          },
+          {
+            kind: 'progress',
+            id: 'pipe',
+            title: '학습 단계',
+            tab: '개요',
+            items: [{ label: 'GPU 스텝', current: 1800, total: 2400, unit: 'steps', tone: 'running' }],
+          },
+          {
+            kind: 'board',
+            id: 'hyp',
+            title: '가설 보드',
+            tab: '실험',
+            columns: [{ title: '채택', cards: [{ title: '필터링 개선', badges: ['+2.1%p'] }] }],
+          },
+          {
+            kind: 'table',
+            id: 'exp',
+            title: '실험 비교',
+            tab: '실험',
+            columns: ['ID', '점수'],
+            rows: [['exp-14', '74.2%']],
+          },
+          {
+            kind: 'markdown',
+            id: 'memo',
+            title: '분석 노트',
+            tab: '실험',
+            content: '### 핵심 발견\n- 추론 정확도 상승\n> 다음 사이클 수학 비중 확대',
+          },
+          {
+            kind: 'log',
+            id: 'logs',
+            title: '실행 로그',
+            tab: '로그',
+            lines: [{ at: '12:41', level: 'info', text: 'eval passed 6/6' }],
+          },
+        ],
+        links: [
+          { label: 'HF 저장소', url: 'https://huggingface.co/roboco-io' },
+          { label: '위험 링크', url: 'javascript:alert(1)' },
+        ],
+        reportedAt: new Date().toISOString(),
+        reportedBy: 'agent:ptok-demo',
+      },
       tokens: [],
       createdAt: '2026-11-27T00:00:00Z',
       updatedAt: '2026-11-27T00:00:00Z',
@@ -587,6 +665,8 @@ test('monitor.js loads cleanly alongside app.js and tool-audit.js and renders ov
   const ui = await loadDashboardWithMonitor();
   assert.equal(ui.get('panel-overview').hidden, false);
   assert.equal(ui.get('panel-legacy').hidden, true);
+  assert.equal(ui.monitor.state.pollIntervalMs, 60000);
+  assert.equal(ui.get('monitor-poll-toggle').textContent, '자동 갱신 켜짐 (60초)');
   assert.equal(ui.get('monitor-mode-badge').textContent, 'Control Plane · AWS 운영 · Aurora DSQL');
   assert.equal(ui.get('monitor-backend-projects').textContent, 'Aurora DSQL');
   assert.equal(ui.get('monitor-backend-delivery').textContent, 'Aurora DSQL');
@@ -948,4 +1028,36 @@ test('HUD renders SVG cost charts without innerHTML, inbox cards, slide-over dra
   assert.match(savedPrefs, /"theme":"light"/);
   assert.match(savedPrefs, /"density":"compact"/);
   assert.ok(!savedPrefs.includes('OPERATOR_SECRET_CANARY'));
+
+  // Project internal dashboard renders safely in Overview HUD (summary in all-projects view, full sections when filtered)
+  assert.match(ui.get('overview-project-dashboards-meta').textContent, /1 \/ 2 프로젝트 보고됨/);
+  assert.match(ui.get('overview-project-dashboards-body').textContent, /SMF SFT-v4 통과/);
+  assert.match(ui.get('overview-project-dashboards-body').textContent, /74\.2%/);
+
+  // Filter to silicon-mf to verify full flexible widgets (pipeline, SVG chart, sparkline, board, markdown, log, sub-tabs) and safe https:// link filtering
+  ui.get('project-filter').value = 'silicon-mf';
+  await ui.get('project-filter').dispatch('change');
+  const dashBody = ui.get('overview-project-dashboards-body');
+  assert.match(dashBody.textContent, /자율 루프 단계/);
+  assert.match(dashBody.textContent, /벤치마크 추이/);
+  assert.match(dashBody.textContent, /학습 단계/);
+  assert.match(dashBody.textContent, /1800 \/ 2400 steps/);
+  assert.match(dashBody.textContent, /가설 보드/);
+  assert.match(dashBody.textContent, /exp-14/);
+  assert.match(dashBody.textContent, /핵심 발견/);
+  assert.match(dashBody.textContent, /eval passed 6\/6/);
+  // SVG sparkline + chart rendered via createElementNS (zero innerHTML)
+  assert.ok(dashBody.findTag('svg').length >= 2, 'sparkline + chart SVGs should render');
+  const anchors = dashBody.findTag('a');
+  assert.equal(anchors.length, 1, 'javascript: links must be dropped client-side too');
+  assert.equal(anchors[0]?.href, 'https://huggingface.co/roboco-io');
+  assert.equal(anchors[0]?.rel, 'noopener noreferrer');
+
+  // Toggle schema guide button
+  ui.get('project-dashboard-guide').hidden = true;
+  await ui.get('toggle-project-dashboard-guide').dispatch('click');
+  assert.equal(ui.get('project-dashboard-guide').hidden, false);
+  assert.match(ui.get('project-dashboard-guide').textContent, /PUT \/api\/projects\/me\/dashboard/);
+  await ui.get('toggle-project-dashboard-guide').dispatch('click');
+  assert.equal(ui.get('project-dashboard-guide').hidden, true);
 });

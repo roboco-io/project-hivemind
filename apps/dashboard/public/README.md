@@ -8,8 +8,8 @@
 
 - `[charts.js:hivemindCharts]` - `renderCostTrendChart`, `renderBreakdownBars`, `renderStepper`, `deliverySteps`, `computeSteps`, `collabSteps`를 노출한다.
 - `[monitor.js:hivemindMonitor]` - `state`, `refresh`, `switchTab`, `selectDelivery`, `selectComputeJob`, `selectCollab`, `openDrawer`, `closeDrawer`, `querySpotPlacement`, `handleKeydown`, `formatUsd`를 노출한다.
-- `[monitor.js:refresh]` - `GET /api/monitor/snapshot`(단일 요청 집계 API, 미지원 시 순차 폴백)을 조회해 프로젝트 목록·필터, Live 스트립, 승인 인박스, 개요 KPI, 예산 미터·SVG 차트, 프로젝트/워크로드/리전/인스턴스별 비용 분포, 실행 중 EC2 실시간 추정·TTL, 통합 이벤트 타임라인, 우측 상세 드로어, 브라우저 탭 제목 배지를 갱신한다.
-- `[monitor.js]`의 운영자 제어 핸들러 - 프로젝트 등록·상태 전환·토큰 발급/폐기(`/api/projects/*`), 명시적 사유 입력과 `approvalFingerprint`를 포함한 SW 전달(`/api/delivery/reconcile`, `/approve`, `/cancel`, `/human-decision`), Spot 컴퓨팅(`/api/compute/sweep-expired`, `/approve`, `/wake`, `/dispatch-verifier`, `/approve-release`, `/publish-release`, `/cancel`), 병렬 협업(`/reconcile`, `/complete`, `/messages`) API를 호출한다.
+- `[monitor.js:refresh]` - `GET /api/monitor/snapshot`(단일 요청 집계 API, 미지원 시 순차 폴백)을 조회해 프로젝트 목록·필터, **프로젝트 내부 현황 대시보드(Declarative v1)**, Live 스트립, 승인 인박스, 개요 KPI, 예산 미터·SVG 차트, 프로젝트/워크로드/리전/인스턴스별 비용 분포, 실행 중 EC2 실시간 추정·TTL, 통합 이벤트 타임라인, 우측 상세 드로어, 브라우저 탭 제목 배지를 갱신한다.
+- `[monitor.js]`의 운영자 제어 핸들러 - 프로젝트 등록·상태 전환·토큰 발급/폐기·내부 대시보드 초기화(`/api/projects/*`), 명시적 사유 입력과 `approvalFingerprint`를 포함한 SW 전달(`/api/delivery/reconcile`, `/approve`, `/cancel`, `/human-decision`), Spot 컴퓨팅(`/api/compute/sweep-expired`, `/approve`, `/wake`, `/dispatch-verifier`, `/approve-release`, `/publish-release`, `/cancel`), 병렬 협업(`/reconcile`, `/complete`, `/messages`) API를 호출한다.
 - `[app.js:api]`, `[app.js:refresh]`, `[app.js:render]` - 로컬·레거시 작업(`/api/state`, `/api/capabilities`, `/api/tasks`, `/api/cloudflare/tasks`)을 조회·표시·제어한다.
 - `[tool-audit.js:renderToolAudit]`, `[tool-audit.js:loadToolAudit]` - 장기 작업 상세에서 `GET /api/cloudflare/autonomous-tasks/:id/tool-calls?limit=20`을 읽어 워커 도구 호출 기록을 표시한다.
 
@@ -26,7 +26,7 @@
 ## Side Effects
 
 - 같은 원점의 `/health`, `/api/*` 경로로 네트워크 요청을 보낸다.
-- 문서가 보이는 동안 `monitor.js`는 선택한 주기(기본 15초, 30초/60초/일시정지 선택 가능), `app.js`는 레거시 탭이 열려 있을 때 2초 간격으로 갱신한다.
+- 문서가 보이는 동안 `monitor.js`는 선택한 주기(기본 60초, 15초/30초/일시정지 선택 가능), `app.js`는 레거시 탭이 열려 있을 때 2초 간격으로 갱신한다.
 - 사용자가 알림 버튼을 명시적으로 켠 경우에만 브라우저 데스크톱 알림 권한을 요청하고 신규 승인 대기·실패를 알린다.
 
 ## Verification

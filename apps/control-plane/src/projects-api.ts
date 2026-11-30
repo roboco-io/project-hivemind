@@ -3,9 +3,11 @@ import type { ApprovalDecisionRecord } from '../../../packages/contracts/src/app
 import type {
   CreateProjectInput,
   IssueProjectTokenInput,
+  ProjectDashboardInput,
   UpdateProjectInput,
 } from '../../../packages/contracts/src/projects.js';
 import { approvalPolicyVersion } from '../../../packages/core/src/approval-policy.js';
+import { PROJECT_DASHBOARD_SCHEMA_DOC } from '../../../packages/core/src/project-dashboard.js';
 import type { ComputeStore } from '../../../packages/core/src/compute.js';
 import type { DeliveryStore } from '../../../packages/core/src/delivery.js';
 import type { AgentCollabService } from '../../../packages/core/src/agent-collab.js';
@@ -36,6 +38,15 @@ export function registerProjectRoutes(app: FastifyInstance, options: ProjectsApi
     templates: PROJECT_TEMPLATE_PRESETS,
   }));
 
+  /** Returns the declarative v1 Project Dashboard schema & example payload for HIVEMIND HUD integration. */
+  app.get('/api/projects/dashboard-schema', { onRequest: operatorOrAgent }, async () => PROJECT_DASHBOARD_SCHEMA_DOC);
+
+  const canWriteProjectDashboard = (scopes: ReadonlySet<string>): boolean =>
+    scopes.has('dashboard:write') ||
+    scopes.has('compute:write') ||
+    scopes.has('delivery:write') ||
+    scopes.has('collab:write');
+
   app.get('/api/projects', { onRequest: operatorOnly }, async () => ({
     storageBackend: store.storageBackend,
     projects: await store.list(),
@@ -65,6 +76,49 @@ export function registerProjectRoutes(app: FastifyInstance, options: ProjectsApi
       projects: await store.list(),
     };
   });
+
+  /** Project-agent convenience endpoint to read its own reported HUD dashboard. */
+  app.get('/api/projects/me/dashboard', { onRequest: operatorOrAgent }, async (request) => {
+    const principal = getPrincipal(request);
+    if (!principal) throw new DomainError('Unauthorized', 401);
+    if (principal.role === 'project_agent') {
+      const project = await store.get(principal.projectId);
+      return { projectId: project.id, dashboard: project.dashboard };
+    }
+    if (principal.role === 'legacy_agent') {
+      const project = principal.projectId ? await store.find(principal.projectId) : null;
+      return { projectId: principal.projectId, dashboard: project?.dashboard ?? null };
+    }
+    const all = await store.list();
+    return {
+      projects: all.map((p) => ({ projectId: p.id, name: p.name, status: p.status, dashboard: p.dashboard })),
+    };
+  });
+
+  /** Project-agent convenience endpoint to push its internal status dashboard to HIVEMIND HUD. */
+  app.put<{ Body: ProjectDashboardInput }>(
+    '/api/projects/me/dashboard',
+    { onRequest: operatorOrAgent, bodyLimit: 131072 },
+    async (request) => {
+      const principal = getPrincipal(request);
+      if (!principal) throw new DomainError('Unauthorized', 401);
+      if (principal.role === 'project_agent') {
+        if (!canWriteProjectDashboard(principal.scopes)) {
+          throw new DomainError("Project token lacks 'dashboard:write' scope", 403);
+        }
+        const dashboard = await store.reportDashboard(principal.projectId, request.body, `agent:${principal.tokenId}`);
+        return { projectId: principal.projectId, dashboard };
+      }
+      if (principal.role === 'legacy_agent') {
+        if (!principal.projectId) {
+          throw new DomainError('Legacy agent token is not bound to a project; use PUT /api/projects/:id/dashboard', 400);
+        }
+        const dashboard = await store.reportDashboard(principal.projectId, request.body, 'agent:legacy');
+        return { projectId: principal.projectId, dashboard };
+      }
+      throw new DomainError('Operator requests must specify a project via PUT /api/projects/:id/dashboard', 400);
+    },
+  );
 
   app.post<{ Body: CreateProjectInput }>(
     '/api/projects',
@@ -130,6 +184,50 @@ export function registerProjectRoutes(app: FastifyInstance, options: ProjectsApi
       projectId: project.id,
       projectBudgetCaps: { [project.id]: project.budget.computeBudgetCapMicros },
     });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/projects/:id/dashboard', { onRequest: operatorOrAgent }, async (request) => {
+    const principal = getPrincipal(request);
+    if (!principal) throw new DomainError('Unauthorized', 401);
+    if (principal.role === 'project_agent' && request.params.id !== principal.projectId) {
+      // Same 404 as a missing project to prevent cross-project ID enumeration.
+      throw new DomainError(`Project '${request.params.id}' not found`, 404);
+    }
+    const project = await store.get(request.params.id);
+    return { projectId: project.id, dashboard: project.dashboard };
+  });
+
+  app.put<{ Params: { id: string }; Body: ProjectDashboardInput }>(
+    '/api/projects/:id/dashboard',
+    { onRequest: operatorOrAgent, bodyLimit: 131072 },
+    async (request) => {
+      const principal = getPrincipal(request);
+      if (!principal) throw new DomainError('Unauthorized', 401);
+      if (principal.role === 'project_agent') {
+        if (request.params.id !== principal.projectId) {
+          throw new DomainError(`Project token for '${principal.projectId}' cannot update dashboard of '${request.params.id}'`, 403);
+        }
+        if (!canWriteProjectDashboard(principal.scopes)) {
+          throw new DomainError("Project token lacks 'dashboard:write' scope", 403);
+        }
+        const dashboard = await store.reportDashboard(principal.projectId, request.body, `agent:${principal.tokenId}`);
+        return { projectId: principal.projectId, dashboard };
+      }
+      if (principal.role === 'legacy_agent') {
+        if (principal.projectId && principal.projectId !== request.params.id) {
+          throw new DomainError(`Agent token for '${principal.projectId}' cannot update dashboard of '${request.params.id}'`, 403);
+        }
+        const dashboard = await store.reportDashboard(request.params.id, request.body, 'agent:legacy');
+        return { projectId: request.params.id, dashboard };
+      }
+      const dashboard = await store.reportDashboard(request.params.id, request.body, 'operator');
+      return { projectId: request.params.id, dashboard };
+    },
+  );
+
+  app.delete<{ Params: { id: string } }>('/api/projects/:id/dashboard', { onRequest: operatorOnly }, async (request) => {
+    await store.clearDashboard(request.params.id, 'operator');
+    return { projectId: request.params.id, cleared: true };
   });
 
   /** Returns the project's approval policy and chronological decision evidence across compute & delivery. */
