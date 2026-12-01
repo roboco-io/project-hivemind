@@ -88,7 +88,8 @@ function createAwsAutonomyDispatcherFactory() {
   });
   return (triggers: AutonomyTriggerStore, delivery: DeliveryStore, orchestrator?: DeliveryOrchestrator, projects?: ProjectStore) =>
     orchestrator
-      ? new AutonomyDispatcher({ triggers, delivery, projects, prepare, dispatchWorker: (taskId, signal) => orchestrator.dispatchWorker(taskId, signal), reconcile: (signal) => orchestrator.reconcileRunningTasks(signal), uploadAcceptance: (task, signal) => orchestrator.uploadAcceptanceSpec(task, signal), primaryRegion: region })
+      ? new AutonomyDispatcher({ triggers, delivery, projects, prepare, dispatchWorker: (taskId, signal) => orchestrator.dispatchWorker(taskId, signal), reconcile: (signal) => orchestrator.reconcileRunningTasks(signal),
+        republish: (taskId, signal) => orchestrator.publishVerified(taskId, signal), uploadAcceptance: (task, signal) => orchestrator.uploadAcceptanceSpec(task, signal), primaryRegion: region })
       : undefined;
 }
 

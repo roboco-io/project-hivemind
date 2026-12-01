@@ -11,6 +11,7 @@ import type { SpotPlacementFeedPort } from '../../../packages/adapters/src/spot-
 import { publishVerifiedDraftPr, type GitHubDraftPrPort } from '../../../packages/adapters/src/draft-pr-publisher.js';
 import { pathsInPatch, touchedProtectedPaths, type DeliveryStore } from '../../../packages/core/src/delivery.js';
 import { selectOptimalSpotPlacement } from '../../../packages/core/src/multi-region.js';
+import { DomainError } from '../../../packages/core/src/store.js';
 
 export interface DeliveryOrchestratorOptions {
   /** Best-effort notification (issue #20). */
@@ -237,7 +238,29 @@ export class DeliveryOrchestrator {
     if (updated.status !== 'verified' || !updated.latestAttestation) {
       return { task: updated };
     }
+    try {
+      return await this.publishVerified(taskId, signal, patchS3Key);
+    } catch (error) {
+      // The verification is already stored; a failed publication leaves the task verified so it can be retried.
+      return { task: await this.recordPublicationFailure(taskId, error) };
+    }
+  }
+
+  /**
+   * Publishes the Draft PR of a verified task (and auto-merges it when the task allows). Used right after
+   * verification and to retry a publication that failed; the patch is the one the verifier checked.
+   */
+  async publishVerified(
+    taskId: string,
+    signal: AbortSignal,
+    patchKey?: string,
+  ): Promise<{ task: DeliveryTask; publication?: DraftPrPublication }> {
+    const updated = await this.options.store.get(taskId);
+    if (updated.status !== 'verified' || !updated.latestAttestation || updated.publication) {
+      throw new DomainError(`Only a verified task without a Draft PR can be published (state ${updated.status})`, 409);
+    }
     const verifiedAttestation = updated.latestAttestation;
+    const patchS3Key = patchKey ?? `patches/${taskId}/${verifiedAttestation.runId}.patch`;
 
     if (!updated.bundle?.s3Key) {
       throw new Error('Cannot publish Draft PR: bundle S3 key missing');
@@ -271,21 +294,31 @@ export class DeliveryOrchestrator {
           })
         : { port: this.options.github!, redactSecrets: [] };
 
-      const publication = await publishVerifiedDraftPr(
-        {
-          task: updated,
-          attestation: verifiedAttestation,
-          bundlePath,
-          expectedBundleSha256: updated.bundle.bundleSha256,
-          patch: patchText,
-          workRoot: scratch,
-          github: resolvedGithub.port,
-          ...(updated.latestWorkerSummary ? { workerSummary: updated.latestWorkerSummary } : {}),
-          redactSecrets: [...(this.options.redactSecrets ?? []), ...(resolvedGithub.redactSecrets ?? [])],
-          now: this.now,
-        },
-        signal,
-      );
+      let publication: DraftPrPublication;
+      try {
+        publication = await publishVerifiedDraftPr(
+          {
+            task: updated,
+            attestation: verifiedAttestation,
+            bundlePath,
+            expectedBundleSha256: updated.bundle.bundleSha256,
+            patch: patchText,
+            workRoot: scratch,
+            github: resolvedGithub.port,
+            ...(updated.latestWorkerSummary ? { workerSummary: updated.latestWorkerSummary } : {}),
+            redactSecrets: [...(this.options.redactSecrets ?? []), ...(resolvedGithub.redactSecrets ?? [])],
+            now: this.now,
+          },
+          signal,
+        );
+      } catch (error) {
+        // Git and GitHub errors can echo the installation token; keep it out of events and logs.
+        let message = error instanceof Error ? error.message : String(error);
+        for (const secret of resolvedGithub.redactSecrets ?? []) {
+          if (secret) message = message.split(secret).join('[REDACTED]');
+        }
+        throw new Error(message);
+      }
 
       const published = await this.options.store.recordDraftPrPublication(taskId, publication);
       if (published.delivery.autoMerge) {
@@ -330,6 +363,17 @@ export class DeliveryOrchestrator {
    * Without this a task whose worker was killed before it could report stays `running` forever.
    * A task without a recorded ECS task (created before the field existed) is left alone.
    */
+  /** Stores and logs why a publication failed, without secrets; returns the still-verified task. */
+  async recordPublicationFailure(taskId: string, error: unknown): Promise<DeliveryTask> {
+    let reason = error instanceof Error ? error.message : String(error);
+    for (const secret of this.options.redactSecrets ?? []) {
+      if (secret) reason = reason.split(secret).join('[REDACTED]');
+    }
+    reason = reason.slice(0, 1000);
+    console.log(JSON.stringify({ event: 'hivemind.delivery.publication_failed', taskId, reason }));
+    return await this.options.store.recordPublicationFailure(taskId, reason);
+  }
+
   async reconcileRunningTasks(signal?: AbortSignal): Promise<DeliveryReconcileResult> {
     const graceMs = this.options.orphanGraceMs ?? 120_000;
     const running = (await this.options.store.list()).filter((t) => t.status === 'running' && t.activeRunId);

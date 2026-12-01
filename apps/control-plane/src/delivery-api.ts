@@ -460,6 +460,22 @@ export function registerDeliveryRoutes(app: FastifyInstance, options: DeliveryAp
     },
   );
 
+  // Retries the Draft PR publication of a verified task whose publication failed (the verifier's patch, as checked).
+  app.post<{ Params: { id: string } }>(
+    '/api/delivery/tasks/:id/publish',
+    { onRequest: operatorOnly, bodyLimit: 1024 },
+    async (request) => {
+      if (!orchestrator) throw new DomainError('Draft PR publication requires the AWS delivery orchestrator', 503);
+      try {
+        return (await orchestrator.publishVerified(request.params.id, AbortSignal.timeout(90_000))).task;
+      } catch (error) {
+        if (error instanceof DomainError) throw error;
+        await orchestrator.recordPublicationFailure(request.params.id, error);
+        throw new DomainError('Draft PR publication failed; the reason is recorded as a delivery.publication_failed event', 502);
+      }
+    },
+  );
+
   app.post<{ Params: { id: string }; Body: VerificationAttestation }>(
     '/api/delivery/tasks/:id/verify',
     { onRequest: workerOnly, bodyLimit: 65536 },

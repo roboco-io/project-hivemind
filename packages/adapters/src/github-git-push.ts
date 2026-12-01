@@ -110,7 +110,9 @@ export function createGitPushCommitMaterializer(options: GitPushMaterializerOpti
             : baseEnv;
           await git(
             repoDir,
-            ['push', '--no-verify', options.remoteUrl, `HEAD:refs/heads/${cleanBranchName}`],
+            // '+' replaces the branch a failed earlier publication of the same task left behind; the branch name is
+            // isolated per task and iteration and checked above to be neither protected nor the base branch.
+            ['push', '--no-verify', options.remoteUrl, `+HEAD:refs/heads/${cleanBranchName}`],
             signal,
             pushEnv,
           );

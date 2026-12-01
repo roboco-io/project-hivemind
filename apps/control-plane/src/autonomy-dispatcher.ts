@@ -25,6 +25,11 @@ export interface AutonomyDispatcherOptions {
    * when a due trigger finds its task still running, so a lost worker does not block the trigger forever.
    */
   reconcile?: (signal: AbortSignal) => Promise<unknown>;
+  /**
+   * Retries the Draft PR publication of a verified task (DeliveryOrchestrator.publishVerified). Called when a
+   * due trigger finds its task verified but unpublished, so a failed publication does not block the trigger.
+   */
+  republish?: (taskId: string, signal: AbortSignal) => Promise<unknown>;
   /** Region the trigger's tasks run in; the agent token exists only on hub workers. */
   primaryRegion: string;
   now?: () => number;
@@ -37,6 +42,8 @@ const OPEN: ReadonlySet<DeliveryTaskStatus> = new Set(['awaiting_approval', 'que
 /** Sends the next "advance one stage" task for each due trigger, never two at once (issue #20). */
 export class AutonomyDispatcher {
   private ticking = false;
+  /** Last publication retry per task, so a publication that keeps failing is retried at most every 10 minutes. */
+  private readonly republishedAt = new Map<string, number>();
   constructor(private readonly options: AutonomyDispatcherOptions) {}
 
   private log(record: Record<string, unknown>): void {
@@ -63,6 +70,16 @@ export class AutonomyDispatcher {
             await this.options.reconcile(signal);
           } catch (error) {
             this.log({ triggerId: trigger.id, reconcileError: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
+          }
+          open = await this.openTask(trigger);
+        }
+        const nowMs = (this.options.now ?? Date.now)();
+        if (open?.status === 'verified' && !open.publication && this.options.republish && nowMs - (this.republishedAt.get(open.id) ?? -Infinity) >= 600_000) {
+          this.republishedAt.set(open.id, nowMs);
+          try {
+            await this.options.republish(open.id, signal);
+          } catch (error) {
+            this.log({ triggerId: trigger.id, taskId: open.id, republishError: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
           }
           open = await this.openTask(trigger);
         }

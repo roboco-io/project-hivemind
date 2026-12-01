@@ -48,6 +48,12 @@ function harness() {
   const reconcileCalls: number[] = [];
   /** Workers that no longer exist; reconcile fails their runs, like DeliveryOrchestrator.reconcileRunningTasks. */
   const lostRuns = new Map<string, string>();
+  const republishCalls: string[] = [];
+  /** What a publication retry does; by default it fails like a GitHub outage and records the reason. */
+  let republish: (taskId: string) => Promise<void> = async (taskId) => {
+    await delivery.recordPublicationFailure(taskId, 'GitHub Draft PR creation failed with HTTP 502');
+    throw new Error('GitHub Draft PR creation failed with HTTP 502');
+  };
   const dispatcher = new AutonomyDispatcher({
     triggers,
     delivery,
@@ -64,11 +70,15 @@ function harness() {
       for (const [taskId, runId] of lostRuns) await delivery.failOrphanedRun(taskId, runId, 'ECS task is no longer known to ECS and never reported a result');
       lostRuns.clear();
     },
+    republish: async (taskId) => {
+      republishCalls.push(taskId);
+      await republish(taskId);
+    },
     primaryRegion: 'ap-northeast-2',
     now,
     log: () => {},
   });
-  return { triggers, delivery, dispatcher, dispatched, uploads, reconcileCalls, lostRuns, advance: (ms: number) => { clock += ms; }, failDispatch: (v: boolean) => { failDispatch = v; } };
+  return { triggers, delivery, dispatcher, dispatched, uploads, reconcileCalls, lostRuns, republishCalls, setRepublish: (fn: (taskId: string) => Promise<void>) => { republish = fn; }, advance: (ms: number) => { clock += ms; }, failDispatch: (v: boolean) => { failDispatch = v; } };
 }
 
 test('a trigger is created disabled, validated, and only sends work once enabled', async () => {
@@ -128,6 +138,56 @@ test('a running task whose worker is gone is reconciled, so the trigger sends th
   assert.equal((await h.delivery.get(firstId!)).status, 'failed');
   assert.equal(next.dispatched.length, 1);
   assert.notEqual(next.dispatched[0], firstId);
+});
+
+test('a verified task whose Draft PR publication failed is retried at most every 10 minutes', async () => {
+  const h = harness();
+  await h.triggers.configure('smf', CONFIG);
+  await h.triggers.setEnabled('smf', true, 'on');
+  const [firstId] = (await h.dispatcher.tick()).dispatched;
+  await h.delivery.startIteration(firstId!, 'ecs-spot-ap-northeast-2-1', 'run-1');
+  const task = await h.delivery.get(firstId!);
+  await h.delivery.recordVerification(firstId!, {
+    runId: 'run-1',
+    iteration: task.currentIteration,
+    baseCommit: BASE,
+    acceptanceTestDigest: task.acceptance.digest,
+    verifiedTreeHash: 'b'.repeat(40),
+    patchSha256: 'c'.repeat(64),
+    checksPassed: true,
+    acceptancePathsUnmodified: true,
+    durationMs: 1000,
+    exitCode: 0,
+    summary: 'Acceptance verification passed.',
+    verifiedAt: new Date().toISOString(),
+  });
+  assert.equal((await h.delivery.get(firstId!)).status, 'verified');
+  h.advance(31 * 60_000);
+  // The retry fails: the reason is kept as an event and the trigger still waits.
+  assert.deepEqual((await h.dispatcher.tick()).skipped, ['smf']);
+  assert.deepEqual(h.republishCalls, [firstId]);
+  const failures = (await h.delivery.events(firstId!)).filter((e) => e.type === 'delivery.publication_failed');
+  assert.equal(failures.length, 1);
+  assert.match(String(failures[0]!.data.reason), /HTTP 502/);
+  assert.equal((await h.delivery.get(firstId!)).status, 'verified');
+  // Within 10 minutes no new retry; after that the retry publishes and the next task goes out.
+  h.advance(5 * 60_000);
+  await h.dispatcher.tick();
+  assert.equal(h.republishCalls.length, 1);
+  h.setRepublish(async (taskId) => { await h.delivery.cancel(taskId, 'published and merged (stub)'); });
+  h.advance(6 * 60_000);
+  const next = await h.dispatcher.tick();
+  assert.equal(h.republishCalls.length, 2);
+  assert.equal(next.dispatched.length, 1);
+  assert.notEqual(next.dispatched[0], firstId);
+});
+
+test('a publication failure can be recorded only for a verified task without a Draft PR', async () => {
+  const h = harness();
+  await h.triggers.configure('smf', CONFIG);
+  await h.triggers.setEnabled('smf', true, 'on');
+  const [firstId] = (await h.dispatcher.tick()).dispatched;
+  await assert.rejects(h.delivery.recordPublicationFailure(firstId!, 'x'), /state queued/);
 });
 
 test('a queued task is not reconciled', async () => {

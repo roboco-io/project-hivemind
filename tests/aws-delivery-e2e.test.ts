@@ -127,10 +127,14 @@ test('full AWS single-path E2E: S3 git bundle -> Spot SIGTERM flush & resume -> 
       push: true,
     });
     let createdPrPayload: Record<string, unknown> | null = null;
+    // The first Draft PR request fails like a GitHub outage; the retry succeeds.
+    let prRequests = 0;
     const github = createGitHubDraftPrPort(
       {
         token: 'ghp_e2e_test_token',
         fetchImpl: async (_url, init) => {
+          prRequests += 1;
+          if (prRequests === 1) return new Response('{"message":"Server Error ghp_e2e_test_token"}', { status: 502 });
           createdPrPayload = JSON.parse(String(init?.body ?? '{}'));
           return new Response(
             JSON.stringify({
@@ -290,7 +294,17 @@ test('full AWS single-path E2E: S3 git bundle -> Spot SIGTERM flush & resume -> 
       },
       signal,
     );
-    const v2 = await orchestrator.handleVerification(task.id, att2, w2.patchS3Key, signal);
+    const failedPublication = await orchestrator.handleVerification(task.id, att2, w2.patchS3Key, signal);
+    // The verification is kept; the task waits for publication and the reason is an event, not an HTTP 500.
+    assert.equal(failedPublication.task.status, 'verified');
+    assert.equal(failedPublication.publication, undefined);
+    const failure = (await store.events(task.id)).find((e) => e.type === 'delivery.publication_failed');
+    assert.match(String(failure?.data.reason), /HTTP 502/);
+    assert.doesNotMatch(JSON.stringify(await store.events(task.id)), /ghp_e2e_test_token/);
+    // The retry publishes the same verified patch, over the branch the first attempt already pushed.
+    const v2 = await orchestrator.publishVerified(task.id, signal);
+    assert.equal(prRequests, 2);
+    await assert.rejects(orchestrator.publishVerified(task.id, signal), /Only a verified task without a Draft PR/);
     assert.equal(v2.task.status, 'draft_pr_published');
     assert.ok(v2.publication);
     assert.equal(v2.publication!.prNumber, 88);

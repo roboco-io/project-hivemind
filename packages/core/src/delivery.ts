@@ -858,6 +858,22 @@ export class DeliveryStore {
     });
   }
 
+  /**
+   * Records why publishing the Draft PR of a verified task failed. The task stays verified and waiting for
+   * publication, so an operator or the autonomy trigger can retry it; the reason is kept as an event.
+   */
+  async recordPublicationFailure(id: string, reason: string): Promise<DeliveryTask> {
+    return this.tx(() => {
+      const task = this.load(id);
+      if (task.status !== 'verified' || task.publication) {
+        throw new DomainError(`Cannot record a publication failure in state ${task.status}`, 409);
+      }
+      const saved = this.save(task);
+      this.emit(saved.id, 'delivery.publication_failed', { reason: text(reason.slice(0, 1000) || 'unknown error', 'publication failure reason', 1000) });
+      return saved;
+    });
+  }
+
   async recordDraftPrPublication(id: string, publication: DraftPrPublication): Promise<DeliveryTask> {
     return this.tx(() => {
       const task = this.load(id);
