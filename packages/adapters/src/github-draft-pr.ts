@@ -1,6 +1,8 @@
 import type { GitHubDraftPrPort, GitHubDraftPrRequest, GitHubDraftPrResponse } from './draft-pr-publisher.js';
 
 export interface GitHubDraftPrClientConfig {
+  /** Wait before the one retry of a failed ready-for-review or merge call. Default: 3 seconds. */
+  retryDelayMs?: number;
   token: string;
   apiOrigin?: string;
   fetchImpl?: typeof fetch;
@@ -55,29 +57,51 @@ export function createGitHubDraftPrPort(
       const data = (await pr.json()) as { node_id?: string; draft?: boolean; state?: string; head?: { sha?: string } };
       if (data.state !== 'open') throw new Error('Pull request is not open');
       if ((data.head?.sha ?? '').toLowerCase() !== request.expectedHeadSha.toLowerCase()) throw new Error('Pull request head moved after verification');
+      // GitHub sometimes fails these calls for a moment (a GraphQL error with HTTP 200, a 5xx, or a 405 while
+      // it is still computing mergeability). Each call is retried once; the reason GitHub gave is kept.
+      const retryDelayMs = config.retryDelayMs ?? 3_000;
+      const pause = () => new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+      const graphqlErrors = (body: unknown): string => {
+        const errors = (body as { errors?: Array<{ message?: unknown; type?: unknown }> } | null)?.errors;
+        if (!Array.isArray(errors) || !errors.length) return '';
+        return errors.map((e) => [e?.type, e?.message].filter((v) => typeof v === 'string').join(': ')).join('; ').slice(0, 300);
+      };
       if (data.draft) {
-        const ready = await fetchImpl(`${apiOrigin}/graphql`, {
-          method: 'POST',
+        let detail = '';
+        let ok = false;
+        for (let attempt = 1; attempt <= 2 && !ok; attempt += 1) {
+          if (attempt === 2) await pause();
+          const ready = await fetchImpl(`${apiOrigin}/graphql`, {
+            method: 'POST',
+            headers,
+            redirect: 'error',
+            body: JSON.stringify({ query: 'mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }', variables: { id: data.node_id } }),
+            signal: timeout(),
+          });
+          const readyBody = (await ready.json().catch(() => null)) as { data?: { markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } } }; errors?: unknown } | null;
+          ok = ready.ok && !readyBody?.errors && readyBody?.data?.markPullRequestReadyForReview?.pullRequest?.isDraft === false;
+          if (!ok) detail = `HTTP ${ready.status}${graphqlErrors(readyBody) ? `: ${graphqlErrors(readyBody)}` : ''}`;
+        }
+        if (!ok) throw new Error(`GitHub could not mark the pull request ready (${detail})`);
+      }
+      let mergedBody: { merged?: boolean; sha?: string; message?: string } | null = null;
+      let mergeStatus = 0;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        if (attempt === 2) await pause();
+        const merged = await fetchImpl(`${prUrl}/merge`, {
+          method: 'PUT',
           headers,
           redirect: 'error',
-          body: JSON.stringify({ query: 'mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }', variables: { id: data.node_id } }),
+          body: JSON.stringify({ sha: request.expectedHeadSha, merge_method: 'squash', commit_title: request.title.slice(0, 200) }),
           signal: timeout(),
         });
-        const readyBody = (await ready.json().catch(() => null)) as { data?: { markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } } }; errors?: unknown } | null;
-        if (!ready.ok || readyBody?.errors || readyBody?.data?.markPullRequestReadyForReview?.pullRequest?.isDraft !== false) {
-          throw new Error(`GitHub could not mark the pull request ready (HTTP ${ready.status})`);
-        }
+        mergeStatus = merged.status;
+        mergedBody = (await merged.json().catch(() => null)) as { merged?: boolean; sha?: string; message?: string } | null;
+        if (merged.ok || !(merged.status >= 500 || merged.status === 405)) break;
       }
-      const merged = await fetchImpl(`${prUrl}/merge`, {
-        method: 'PUT',
-        headers,
-        redirect: 'error',
-        body: JSON.stringify({ sha: request.expectedHeadSha, merge_method: 'squash', commit_title: request.title.slice(0, 200) }),
-        signal: timeout(),
-      });
-      const mergedBody = (await merged.json().catch(() => null)) as { merged?: boolean; sha?: string } | null;
-      if (!merged.ok || mergedBody?.merged !== true || !/^[a-f0-9]{40}$/i.test(mergedBody.sha ?? '')) {
-        throw new Error(`GitHub merge failed with HTTP ${merged.status}`);
+      if (mergeStatus < 200 || mergeStatus >= 300 || mergedBody?.merged !== true || !/^[a-f0-9]{40}$/i.test(mergedBody.sha ?? '')) {
+        const why = typeof mergedBody?.message === 'string' ? `: ${mergedBody.message.slice(0, 200)}` : '';
+        throw new Error(`GitHub merge failed with HTTP ${mergeStatus}${why}`);
       }
       return { mergeCommitSha: mergedBody.sha!.toLowerCase() };
     },

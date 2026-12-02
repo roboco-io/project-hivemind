@@ -61,6 +61,7 @@ test('the agent token reaches only the Model Factory agent routes', async (t) =>
     ['POST', '/api/compute/sweep-expired', {}],
     ['POST', '/api/delivery/tasks', {}],
     ['POST', '/api/delivery/tasks/dlv-x/publish', {}],
+    ['POST', '/api/delivery/tasks/dlv-x/merge', {}],
     ['GET', '/api/collab/sessions'],
     ['GET', '/api/capabilities'],
   ];

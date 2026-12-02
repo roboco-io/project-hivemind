@@ -358,11 +358,6 @@ export class DeliveryOrchestrator {
     }
   }
 
-  /**
-   * Finds `running` tasks whose ECS task (worker or verifier) stopped or is unknown to ECS, and fails them.
-   * Without this a task whose worker was killed before it could report stays `running` forever.
-   * A task without a recorded ECS task (created before the field existed) is left alone.
-   */
   /** Stores and logs why a publication failed, without secrets; returns the still-verified task. */
   async recordPublicationFailure(taskId: string, error: unknown): Promise<DeliveryTask> {
     let reason = error instanceof Error ? error.message : String(error);
@@ -374,6 +369,42 @@ export class DeliveryOrchestrator {
     return await this.options.store.recordPublicationFailure(taskId, reason);
   }
 
+  /**
+   * Retries the auto-merge of a published task whose merge GitHub refused for a reason that may pass (an
+   * outage, a draft that stayed a draft). A change that touches protected paths is never retried here.
+   */
+  async retryAutoMerge(taskId: string, signal: AbortSignal): Promise<DeliveryTask> {
+    const task = await this.options.store.get(taskId);
+    if (task.status !== 'draft_pr_published' || task.waitReason !== 'auto_merge_refused' || !task.delivery.autoMerge || !task.publication || !task.latestAttestation || !task.bundle?.s3Key) {
+      throw new DomainError(`Only a published task whose auto-merge was refused can be retried (state ${task.status})`, 409);
+    }
+    const patchBytes = await this.options.s3.getObject(`patches/${taskId}/${task.latestAttestation.runId}.patch`, task.latestAttestation.patchSha256, signal);
+    const patchText = Buffer.from(patchBytes).toString('utf8');
+    if (createHash('sha256').update(patchText, 'utf8').digest('hex') !== task.latestAttestation.patchSha256) {
+      throw new Error('Downloaded patch SHA-256 does not match attestation');
+    }
+    const touched = touchedProtectedPaths(pathsInPatch(patchText), task.delivery.protectedPaths ?? []);
+    if (touched.length) {
+      throw new DomainError(`The change touches protected paths and needs a person: ${touched.slice(0, 20).join(', ')}`, 409);
+    }
+    const scratch = await mkdtemp(join(this.workRoot, 'hivemind-merge-'));
+    try {
+      const bundlePath = join(scratch, 'pinned.bundle');
+      await writeFile(bundlePath, await this.options.s3.getObject(task.bundle.s3Key, task.bundle.bundleSha256, signal));
+      const resolvedGithub = this.options.githubFactory
+        ? await this.options.githubFactory({ task, bundlePath, expectedBundleSha256: task.bundle.bundleSha256, workRoot: scratch, signal })
+        : { port: this.options.github!, redactSecrets: [] };
+      return await this.autoMerge(task, patchText, resolvedGithub.port, signal);
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Finds `running` tasks whose ECS task (worker or verifier) stopped or is unknown to ECS, and fails them.
+   * Without this a task whose worker was killed before it could report stays `running` forever.
+   * A task without a recorded ECS task (created before the field existed) is left alone.
+   */
   async reconcileRunningTasks(signal?: AbortSignal): Promise<DeliveryReconcileResult> {
     const graceMs = this.options.orphanGraceMs ?? 120_000;
     const running = (await this.options.store.list()).filter((t) => t.status === 'running' && t.activeRunId);

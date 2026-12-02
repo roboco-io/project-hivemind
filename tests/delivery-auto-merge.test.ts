@@ -154,3 +154,108 @@ test('the GitHub client marks the draft ready and squash-merges pinned to the ve
   );
   await assert.rejects(moved.mergePullRequest!({ repository: REPO, prNumber: 7, expectedHeadSha: HEAD, title: 't' }, AbortSignal.timeout(5000)), /head moved/);
 });
+
+test('the GitHub client retries a ready-for-review or merge call GitHub failed for a moment, and keeps the reason', async () => {
+  const calls: string[] = [];
+  let graphqlFailures = 1;
+  let mergeFailures = 1;
+  const github = createGitHubDraftPrPort(
+    {
+      token: 'ghs_test',
+      retryDelayMs: 0,
+      fetchImpl: (async (url: string) => {
+        const path = new URL(String(url)).pathname;
+        calls.push(path);
+        if (path.endsWith('/pulls/7')) return Response.json({ node_id: 'PR_1', draft: true, state: 'open', head: { sha: HEAD } });
+        if (path === '/graphql') {
+          if (graphqlFailures-- > 0) return Response.json({ errors: [{ type: 'SERVICE_UNAVAILABLE', message: 'Something went wrong' }] });
+          return Response.json({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } });
+        }
+        if (mergeFailures-- > 0) return Response.json({ message: 'Base branch was modified. Review and try the merge again.' }, { status: 405 });
+        return Response.json({ merged: true, sha: '9'.repeat(40) });
+      }) as typeof fetch,
+    },
+    { async createIsolatedBranchCommit() { throw new Error('unused'); } },
+  );
+  const result = await github.mergePullRequest!({ repository: REPO, prNumber: 7, expectedHeadSha: HEAD, title: 't' }, AbortSignal.timeout(5000));
+  assert.equal(result.mergeCommitSha, '9'.repeat(40));
+  assert.equal(calls.filter((c) => c === '/graphql').length, 2);
+  assert.equal(calls.filter((c) => c.endsWith('/merge')).length, 2);
+
+  // A failure that lasts is reported with what GitHub said.
+  graphqlFailures = 5;
+  await assert.rejects(
+    github.mergePullRequest!({ repository: REPO, prNumber: 7, expectedHeadSha: HEAD, title: 't' }, AbortSignal.timeout(5000)),
+    /could not mark the pull request ready \(HTTP 200: SERVICE_UNAVAILABLE: Something went wrong\)/,
+  );
+  graphqlFailures = 0;
+  mergeFailures = 0;
+  const conflict = createGitHubDraftPrPort(
+    {
+      token: 'ghs_test',
+      retryDelayMs: 0,
+      fetchImpl: (async (url: string) => {
+        const path = new URL(String(url)).pathname;
+        if (path.endsWith('/pulls/7')) return Response.json({ node_id: 'PR_1', draft: false, state: 'open', head: { sha: HEAD } });
+        return Response.json({ message: 'Head branch was modified. Review and try the merge again.' }, { status: 409 });
+      }) as typeof fetch,
+    },
+    { async createIsolatedBranchCommit() { throw new Error('unused'); } },
+  );
+  await assert.rejects(conflict.mergePullRequest!({ repository: REPO, prNumber: 7, expectedHeadSha: HEAD, title: 't' }, AbortSignal.timeout(5000)), /HTTP 409: Head branch was modified/);
+});
+
+test('an operator retries a refused auto-merge; a protected-path change is never retried', async () => {
+  const { createHash } = await import('node:crypto');
+  for (const variant of ['transient', 'protected'] as const) {
+    const store = new DeliveryStore(':memory:', Date.now, [REPO]);
+    const patch = variant === 'protected' ? patchTouching('plans/a.md', 'ledger/policy.json') : patchTouching('plans/a.md');
+    const patchSha256 = createHash('sha256').update(patch, 'utf8').digest('hex');
+    const draft = await store.create(input());
+    await store.approve(draft.id, draft.approvalFingerprint, 'trigger');
+    await store.startIteration(draft.id, 'w-1', 'run-1');
+    await store.recordVerification(draft.id, {
+      runId: 'run-1', iteration: 1, baseCommit: BASE, acceptanceTestDigest: draft.acceptance.digest, verifiedTreeHash: TREE,
+      patchSha256, checksPassed: true, acceptancePathsUnmodified: true, durationMs: 1, exitCode: 0, summary: 'npm test passed', verifiedAt: '2026-11-28T00:00:00Z',
+    });
+    const task = await store.recordDraftPrPublication(draft.id, {
+      branchName: `hivemind/autonomy/${draft.id}-r1`, commitSha: HEAD, prTreeHash: TREE, prNumber: 7,
+      prUrl: `https://github.com/${REPO}/pull/7`, verifiedTreeHash: TREE, acceptanceTestDigest: draft.acceptance.digest,
+      patchSha256, publishedAt: '2026-11-28T00:01:00Z',
+    });
+    let fail = true;
+    let merges = 0;
+    const github: GitHubDraftPrPort = {
+      async publishDraftPr() { throw new Error('unused'); },
+      async mergePullRequest() {
+        merges += 1;
+        if (fail) throw new Error('GitHub could not mark the pull request ready (HTTP 200: Something went wrong)');
+        return { mergeCommitSha: '9'.repeat(40) };
+      },
+    };
+    const reads: string[] = [];
+    const orch = new DeliveryOrchestrator({
+      store,
+      github,
+      s3: { async getObject(key: string) { reads.push(key); return new TextEncoder().encode(key.startsWith('patches/') ? patch : 'bundle'); } },
+      ecs: {} as never,
+      notify: async () => {},
+      onAutoMergeRefused: async () => {},
+    } as never);
+    const autoMerge = (t: DeliveryTask) => (orch as unknown as { autoMerge(t: DeliveryTask, p: string, g: GitHubDraftPrPort, s: AbortSignal): Promise<DeliveryTask> }).autoMerge(t, patch, github, AbortSignal.timeout(5000));
+    const refused = await autoMerge(task);
+    assert.equal(refused.waitReason, 'auto_merge_refused', variant);
+    const mergesBefore = merges;
+    fail = false;
+    if (variant === 'transient') {
+      const merged = await orch.retryAutoMerge(task.id, AbortSignal.timeout(5000));
+      assert.equal(merged.status, 'approved');
+      assert.equal(merged.autoMerge?.mergeCommitSha, '9'.repeat(40));
+      assert.ok(reads.includes(`patches/${task.id}/run-1.patch`));
+      await assert.rejects(orch.retryAutoMerge(task.id, AbortSignal.timeout(5000)), /Only a published task whose auto-merge was refused/);
+    } else {
+      await assert.rejects(orch.retryAutoMerge(task.id, AbortSignal.timeout(5000)), /touches protected paths/);
+      assert.equal(merges, mergesBefore, 'no merge call for a protected-path change');
+    }
+  }
+});
