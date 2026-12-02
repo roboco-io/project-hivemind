@@ -10,7 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { z } from 'zod';
-import { createHivemindMcpServer, loadMcpSettings } from '../apps/mcp-server/src/server.js';
+import { createHivemindMcpServer, MAX_TOOL_INPUT_ELEMENTS, loadMcpSettings } from '../apps/mcp-server/src/server.js';
 
 const operatorToken = 'mcp-test-operator-private-sentinel';
 const repo = { id: 'cloudflare', name: 'explicit-target-fixture', baseCommit: 'a'.repeat(40), testProfile: 'default', testCommand: ['node', '--test'] };
@@ -69,12 +69,12 @@ test('real SDK handshake lists exactly twenty-two named operator tools with expl
   assert.equal(tools.find(tool => tool.name === 'hivemind_autonomous_cancel')!.annotations!.destructiveHint, true);
 });
 
-test('actual SDK retains the finite 512-element guard independently of production Zod limits',async t=>{
+test('actual SDK retains the finite element guard independently of production Zod limits',async t=>{
   const {server,client,api}=await session(t);let calls=0;
   // Test-only tool isolates SDK counting: the schema permits both boundary inputs.
-  server.registerTool('fixture_bounded_input',{inputSchema:z.strictObject({values:z.array(z.string()).max(512)})},async()=>{calls++;return {content:[{type:'text',text:'ok'}]};});
-  assert.equal((await client.callTool({name:'fixture_bounded_input',arguments:{values:Array(511).fill('value')}})).isError,undefined);
-  const denied=await client.callTool({name:'fixture_bounded_input',arguments:{values:Array(512).fill(operatorToken)}});assert.equal(denied.isError,true);assert.equal(calls,1);assert.equal(api.calls.length,0);assert.ok(!JSON.stringify(denied).includes(operatorToken));
+  server.registerTool('fixture_bounded_input',{inputSchema:z.strictObject({values:z.array(z.string()).max(MAX_TOOL_INPUT_ELEMENTS)})},async()=>{calls++;return {content:[{type:'text',text:'ok'}]};});
+  assert.equal((await client.callTool({name:'fixture_bounded_input',arguments:{values:Array(MAX_TOOL_INPUT_ELEMENTS-1).fill('value')}})).isError,undefined);
+  const denied=await client.callTool({name:'fixture_bounded_input',arguments:{values:Array(MAX_TOOL_INPUT_ELEMENTS).fill(operatorToken)}});assert.equal(denied.isError,true);assert.equal(calls,1);assert.equal(api.calls.length,0);assert.ok(!JSON.stringify(denied).includes(operatorToken));
 });
 
 test('status names the pinned target and list exposes only bounded Cloudflare task summaries', async t => {

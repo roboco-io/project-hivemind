@@ -3,7 +3,7 @@ import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildApp } from '../apps/control-plane/src/app.js';
-import { createHivemindMcpServer } from '../apps/mcp-server/src/server.js';
+import { createHivemindMcpServer, MAX_TOOL_INPUT_ELEMENTS } from '../apps/mcp-server/src/server.js';
 
 const OP = 'op-project-dashboard-test-token-1234567890';
 const WK = 'wk-project-dashboard-test-token-1234567890';
@@ -404,4 +404,74 @@ test('MCP project-agent reports and reads flexible project dashboard via hivemin
   assert.equal(fetched.isError, undefined);
   assert.equal(fetched.structuredContent?.dashboard.headline, 'MCP 보고: 3차 평가 진행 중');
   assert.equal(fetched.structuredContent?.dashboard.metrics.length, 1);
+});
+
+test('MCP accepts a schema-sized dashboard report with more than 512 input elements and still caps oversized input', async (t) => {
+  const app = buildApp({ operatorToken: OP, workerToken: WK });
+  t.after(() => app.close());
+
+  await app.inject({
+    method: 'POST',
+    url: '/api/projects',
+    headers: opHeaders,
+    payload: { id: 'smf-wide', name: 'SMF Wide', template: 'model-factory' },
+  });
+  const token = (
+    await app.inject({ method: 'POST', url: '/api/projects/smf-wide/tokens', headers: opHeaders, payload: { label: 'mcp' } })
+  ).json().token as string;
+
+  let requests = 0;
+  const fetchImpl: typeof fetch = async (input, init) => {
+    requests += 1;
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((v, k) => {
+      headers[k] = v;
+    });
+    const res = await app.inject({
+      method: (init?.method ?? 'GET') as 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+      url: `${url.pathname}${url.search}`,
+      headers,
+      ...(init?.body ? { payload: String(init.body) } : {}),
+    });
+    return new Response(res.body, { status: res.statusCode, headers: { 'content-type': 'application/json' } });
+  };
+
+  const server = createHivemindMcpServer({ apiUrl: 'http://127.0.0.1:4310', operatorToken: token, profile: 'project-agent', fetchImpl });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'test-project-dashboard-wide', version: '0.1.0' });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+
+  // 표 한 개가 스키마 최대 크기(60행 × 10열)이면 인자 원소가 600개를 넘는다.
+  const columns = Array.from({ length: 10 }, (_, c) => `열 ${c}`);
+  const rows = Array.from({ length: 60 }, (_, r) => columns.map((_, c) => `${r}-${c}`));
+  const timeline = Array.from({ length: 40 }, (_, i) => ({ at: `2026-11-30 0${i % 10}:00 UTC`, title: `실행 ${i}`, detail: '커밋 abcdef0', tone: 'success' }));
+  const reported = (await client.callTool({
+    name: 'hivemind_project_report_dashboard',
+    arguments: {
+      schemaVersion: 1,
+      headline: '레인 3개 현황',
+      sections: [
+        { kind: 'table', id: 'wide', title: '큰 표', columns, rows },
+        { kind: 'timeline', id: 'runs', title: '최근 실행', items: timeline },
+      ],
+    },
+  })) as { isError?: boolean; structuredContent?: { projectId: string; dashboard: { sections: Array<{ rows?: unknown[]; items?: unknown[] }> } } };
+  assert.equal(reported.isError, undefined);
+  assert.equal(reported.structuredContent?.projectId, 'smf-wide');
+  assert.equal(reported.structuredContent?.dashboard.sections[0]?.rows?.length, 60);
+  assert.equal(reported.structuredContent?.dashboard.sections[1]?.items?.length, 40);
+
+  // 상한을 넘는 인자는 네트워크 호출 없이 거절한다.
+  const before = requests;
+  const oversized = (await client.callTool({
+    name: 'hivemind_project_report_dashboard',
+    arguments: { headline: '너무 큰 보고', links: Array.from({ length: MAX_TOOL_INPUT_ELEMENTS + 1 }, () => 'x') },
+  })) as { isError?: boolean };
+  assert.equal(oversized.isError, true);
+  assert.equal(requests, before);
 });
