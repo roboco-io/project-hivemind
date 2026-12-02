@@ -1,6 +1,8 @@
 import type {
   ComputeArtifactReceipt,
+  ComputeInputSpec,
   ComputeJob,
+  ComputeJobDiagnostics,
   ComputePlacementPlan,
   ComputeReleaseAttestation,
   ComputeReleaseDecision,
@@ -156,6 +158,28 @@ function shellSingleQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+export function sanitizeDiagnosticsLog(raw: string): string {
+  return raw
+    .replace(/\u0000/g, '')
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/\b(hmproj|hf|ghp|ghs|gho|ghu|ghr|github_pat|xox[baprs])_[A-Za-z0-9_-]{8,}\b/g, '$1_[REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{12,})\b/g, '[REDACTED]')
+    .replace(/\b(A(?:KIA|SIA)[0-9A-Z]{16})\b/g, '[REDACTED]')
+    .replace(/(AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|HIVEMIND_(?:OPERATOR|AGENT|WORKER)_TOKEN)\s*[:=]\s*[^\s'"\r\n]+/gi, '$1=[REDACTED]');
+}
+
+function extractFirstErrorLine(text: string): string | null {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/(accessdenied|traceback|exception|fatal|error:|failed|command not found|no such file|permission denied|killed|oom|exit code [1-9])/i.test(trimmed)) {
+      return trimmed.slice(0, 300);
+    }
+  }
+  return null;
+}
+
 export function composeComputeUserData(
   job: ComputeJob,
   envMeta: { artifactsBucket?: string; artifactsRegion?: string; stagingRoleId?: string },
@@ -247,22 +271,34 @@ export class ComputeOrchestrator {
     }
   }
 
-  private async verifyPinnedInputsInS3(job: ComputeJob, signal?: AbortSignal): Promise<void> {
-    if (!job.compute.inputs) return;
-    const { s3Prefix, files } = job.compute.inputs;
+  private async verifyInputManifestInS3(
+    manifest: ComputeInputSpec,
+    label: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const { s3Prefix, files } = manifest;
     for (const file of files) {
       const key = `${s3Prefix}/${file.path}`;
       if (file.sizeBytes <= MAX_INLINE_INPUT_VERIFY_BYTES) {
         const bytes = await this.options.s3.getObject(key, file.sha256, signal);
         if (bytes.byteLength !== file.sizeBytes) {
-          throw new Error(`Pinned input size mismatch for ${key}: expected ${file.sizeBytes}, got ${bytes.byteLength}`);
+          throw new Error(`Pinned ${label} size mismatch for ${key}: expected ${file.sizeBytes}, got ${bytes.byteLength}`);
         }
       } else if (this.options.s3.headObject) {
         const head = await this.options.s3.headObject(key, signal);
         if (head.contentLength !== file.sizeBytes) {
-          throw new Error(`Pinned input size mismatch for ${key}: expected ${file.sizeBytes}, got ${head.contentLength}`);
+          throw new Error(`Pinned ${label} size mismatch for ${key}: expected ${file.sizeBytes}, got ${head.contentLength}`);
         }
       }
+    }
+  }
+
+  private async verifyPinnedInputsInS3(job: ComputeJob, signal?: AbortSignal): Promise<void> {
+    if (job.compute.inputs) {
+      await this.verifyInputManifestInS3(job.compute.inputs, 'input', signal);
+    }
+    if (job.compute.verifierInputs) {
+      await this.verifyInputManifestInS3(job.compute.verifierInputs, 'verifier input', signal);
     }
   }
 
@@ -680,6 +716,97 @@ export class ComputeOrchestrator {
     return cancelled;
   }
 
+  async getJobDiagnostics(
+    jobId: string,
+    options: { maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<ComputeJobDiagnostics> {
+    const job = await this.options.store.get(jobId);
+    const maxBytes = Math.min(65_536, Math.max(1_024, Math.trunc(options.maxBytes ?? 32_768)));
+    const candidates: Array<{ source: 'artifact' | 'staging'; key: string }> = [
+      { source: 'artifact', key: `${job.compute.s3ArtifactPrefix}/diagnostics/instance.log` },
+    ];
+    if (this.options.trainingRoleId && job.instance?.instanceId) {
+      candidates.push({
+        source: 'staging',
+        key: `${stagingPrefixBase(this.options.trainingRoleId)}${job.instance.instanceId}/diagnostics/instance.log`,
+      });
+    }
+    const checkedPaths = candidates.map((c) => c.key);
+    let found: { source: 'artifact' | 'staging'; key: string; bytes: Uint8Array } | null = null;
+    for (const candidate of candidates) {
+      try {
+        const bytes = await this.options.s3.getObject(candidate.key, undefined, options.signal);
+        found = { source: candidate.source, key: candidate.key, bytes };
+        break;
+      } catch {
+        // Object not present at this prefix; try next candidate.
+      }
+    }
+
+    if (!found) {
+      return {
+        jobId: job.id,
+        projectId: job.projectId,
+        workloadId: job.workloadId,
+        status: job.status,
+        waitReason: job.waitReason,
+        instanceId: job.instance?.instanceId ?? null,
+        instanceState: job.instance?.state ?? null,
+        failureReason: job.failureReason,
+        diagnostics: [...job.diagnostics],
+        instanceLog: {
+          available: false,
+          source: null,
+          s3Key: null,
+          checkedPaths,
+          sizeBytes: null,
+          truncated: false,
+          firstErrorLine: null,
+          content: null,
+          message: 'No diagnostics/instance.log object was found at the artifact or instance staging prefix.',
+        },
+      };
+    }
+
+    const rawText = Buffer.from(found.bytes).toString('utf8');
+    const redacted = sanitizeDiagnosticsLog(rawText);
+    const firstErrorLine = extractFirstErrorLine(redacted);
+    const redactedBytes = Buffer.byteLength(redacted, 'utf8');
+    let content = redacted;
+    let truncated = false;
+    if (redactedBytes > maxBytes) {
+      truncated = true;
+      const headBudget = Math.max(256, Math.floor(maxBytes * 0.3));
+      const tailBudget = Math.max(512, maxBytes - headBudget - 96);
+      const head = Buffer.from(redacted, 'utf8').subarray(0, headBudget).toString('utf8');
+      const tail = Buffer.from(redacted, 'utf8').subarray(redactedBytes - tailBudget).toString('utf8');
+      content = `${head}\n... [truncated ${redactedBytes - headBudget - tailBudget} bytes] ...\n${tail}`;
+    }
+
+    return {
+      jobId: job.id,
+      projectId: job.projectId,
+      workloadId: job.workloadId,
+      status: job.status,
+      waitReason: job.waitReason,
+      instanceId: job.instance?.instanceId ?? null,
+      instanceState: job.instance?.state ?? null,
+      failureReason: job.failureReason,
+      diagnostics: [...job.diagnostics],
+      instanceLog: {
+        available: true,
+        source: found.source,
+        s3Key: found.key,
+        checkedPaths,
+        sizeBytes: found.bytes.byteLength,
+        truncated,
+        firstErrorLine,
+        content,
+        message: `Loaded sanitized diagnostics/instance.log from ${found.source} prefix (${found.bytes.byteLength} bytes).`,
+      },
+    };
+  }
+
   async dispatchReleaseVerifier(jobId: string, signal?: AbortSignal): Promise<ComputeJob> {
     if (!this.options.verifierLauncher) {
       throw new Error('Independent release verifier is not configured');
@@ -694,6 +821,9 @@ export class ComputeOrchestrator {
       expectedManifestDigest: job.receipt.manifestDigest,
       releaseCheckCommand: job.releasePolicy.releaseCheckCommand,
       ...(job.compute.inputs ? { inputs: { s3Prefix: job.compute.inputs.s3Prefix, files: job.compute.inputs.files } } : {}),
+      ...(job.compute.verifierInputs
+        ? { verifierInputs: { s3Prefix: job.compute.verifierInputs.s3Prefix, files: job.compute.verifierInputs.files } }
+        : {}),
     };
     const specBase64 = Buffer.from(JSON.stringify(spec), 'utf8').toString('base64');
     const launched = await this.options.verifierLauncher.launchModelReleaseVerifier({ jobId: job.id, specBase64 }, signal);

@@ -139,6 +139,7 @@ test('the MCP agent profile exposes no release, delivery write, collaboration or
     'hivemind_compute_approve',
     'hivemind_compute_cancel',
     'hivemind_compute_create',
+    'hivemind_compute_diagnostics',
     'hivemind_compute_dispatch_verifier',
     'hivemind_compute_get',
     'hivemind_compute_ledger',

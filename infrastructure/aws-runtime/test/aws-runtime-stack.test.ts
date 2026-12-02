@@ -425,8 +425,21 @@ test('agent credentials parent role is separate, assumable only by the Control P
   assert.match(cp, /sts:AssumeRole/);
   const env = JSON.stringify(template.findResources('AWS::ECS::TaskDefinition'));
   assert.match(env, /HIVEMIND_AGENT_CREDENTIALS_PARENT_ROLE_ARN/);
-  assert.match(env, /spot-placement-read,project-inputs-upload,project-artifacts-read,model-inputs-upload,model-artifacts-read/);
+  assert.match(
+    env,
+    /spot-placement-read,project-inputs-upload,project-verifier-inputs-upload,project-artifacts-read,model-inputs-upload,model-verifier-inputs-upload,model-artifacts-read/,
+  );
   assert.match(env, /HIVEMIND_ARTIFACTS_KMS_KEY_ARN/);
+
+  // Training instance role explicitly denies reading verifier-inputs/*
+  const trainingPolicies = JSON.stringify(
+    policies
+      .filter((p) => JSON.stringify(p.Properties.Roles).includes('ModelFactoryTrainingInstanceRole'))
+      .map((p) => p.Properties.PolicyDocument),
+  );
+  assert.match(trainingPolicies, /DenyVerifierInputsRead/);
+  assert.match(trainingPolicies, /models\/\*\/verifier-inputs\/\*/);
+  assert.match(trainingPolicies, /projects\/\*\/\*\/verifier-inputs\/\*/);
 });
 
 test('the MCP tunnel role can only find the Control Plane task and port-forward to it', () => {

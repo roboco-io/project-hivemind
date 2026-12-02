@@ -464,6 +464,17 @@ export class AwsRuntimeStack extends Stack {
     );
     this.trainingInstanceRole.addToPolicy(
       new iam.PolicyStatement({
+        sid: 'DenyVerifierInputsRead',
+        effect: iam.Effect.DENY,
+        actions: ['s3:GetObject'],
+        resources: [
+          this.artifactsBucket.arnForObjects('models/*/verifier-inputs/*'),
+          this.artifactsBucket.arnForObjects('projects/*/*/verifier-inputs/*'),
+        ],
+      }),
+    );
+    this.trainingInstanceRole.addToPolicy(
+      new iam.PolicyStatement({
         sid: 'KmsAccessForArtifactsBucket',
         actions: ['kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey'],
         resources: [artifactKey.keyArn],
@@ -513,7 +524,9 @@ export class AwsRuntimeStack extends Stack {
         actions: ['s3:PutObject', 's3:GetObject'],
         resources: [
           this.artifactsBucket.arnForObjects('models/*/inputs/*'),
+          this.artifactsBucket.arnForObjects('models/*/verifier-inputs/*'),
           this.artifactsBucket.arnForObjects('projects/*/*/inputs/*'),
+          this.artifactsBucket.arnForObjects('projects/*/*/verifier-inputs/*'),
         ],
       }),
     );
@@ -534,7 +547,14 @@ export class AwsRuntimeStack extends Stack {
         resources: [this.artifactsBucket.bucketArn],
         conditions: {
           StringLike: {
-            's3:prefix': ['models/*/inputs/*', 'models/*/runs/*', 'projects/*/*/inputs/*', 'projects/*/*/runs/*'],
+            's3:prefix': [
+              'models/*/inputs/*',
+              'models/*/verifier-inputs/*',
+              'models/*/runs/*',
+              'projects/*/*/inputs/*',
+              'projects/*/*/verifier-inputs/*',
+              'projects/*/*/runs/*',
+            ],
           },
         },
       }),
@@ -692,7 +712,7 @@ export class AwsRuntimeStack extends Stack {
         HIVEMIND_MF_INSTANCE_PROFILE_ARN: this.trainingInstanceProfile.attrArn,
         HIVEMIND_MF_TRAINING_ROLE_ID: this.trainingInstanceRole.roleId,
         HIVEMIND_AGENT_CREDENTIALS_PARENT_ROLE_ARN: this.agentCredentialsParentRole.roleArn,
-        HIVEMIND_AGENT_CREDENTIAL_PURPOSES: 'spot-placement-read,project-inputs-upload,project-artifacts-read,model-inputs-upload,model-artifacts-read',
+        HIVEMIND_AGENT_CREDENTIAL_PURPOSES: 'spot-placement-read,project-inputs-upload,project-verifier-inputs-upload,project-artifacts-read,model-inputs-upload,model-verifier-inputs-upload,model-artifacts-read',
         HIVEMIND_ARTIFACTS_KMS_KEY_ARN: artifactKey.keyArn,
         HIVEMIND_MF_ALLOWED_REGIONS: 'ap-northeast-2,us-east-2,us-east-1,us-west-2,ap-northeast-1',
         ...(cfg.computeBudgetCapMicros ? { HIVEMIND_COMPUTE_BUDGET_CAP_MICROS: cfg.computeBudgetCapMicros } : {}),

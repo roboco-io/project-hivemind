@@ -60,7 +60,14 @@ export interface ComputeSpec {
   /** Root volume size in GiB. Omitted: the AMI's own size. */
   rootVolumeGb?: number;
   s3ArtifactPrefix: string;
+  /** Pinned inputs readable by BOTH the training instance and the independent verifier (under inputs/). */
   inputs?: ComputeInputSpec;
+  /**
+   * Pinned verifier-only inputs (under verifier-inputs/).
+   * Training instances are denied read access by IAM and never receive this manifest;
+   * only the independent release verifier verifies SHA-256 hashes and exposes HIVEMIND_VERIFIER_INPUTS_DIR.
+   */
+  verifierInputs?: ComputeInputSpec;
 }
 
 /**
@@ -247,10 +254,36 @@ export interface CreateComputeJob {
   workloadKind?: ComputeWorkloadKind;
   repository: string;
   baseCommit: string;
-  compute: Omit<ComputeSpec, 'inputs'> & {
+  compute: Omit<ComputeSpec, 'inputs' | 'verifierInputs'> & {
     inputs?: Omit<ComputeInputSpec, 'digest'> & { digest?: string };
+    verifierInputs?: Omit<ComputeInputSpec, 'digest'> & { digest?: string };
   };
   releasePolicy: ComputeReleasePolicy;
+}
+
+export interface ComputeInstanceLogDiagnostics {
+  available: boolean;
+  source: 'artifact' | 'staging' | null;
+  s3Key: string | null;
+  checkedPaths: string[];
+  sizeBytes: number | null;
+  truncated: boolean;
+  firstErrorLine: string | null;
+  content: string | null;
+  message: string;
+}
+
+export interface ComputeJobDiagnostics {
+  jobId: string;
+  projectId: string;
+  workloadId: string;
+  status: ComputeJobStatus;
+  waitReason: ComputeWaitReason;
+  instanceId: string | null;
+  instanceState: Ec2InstanceLifecycleState | null;
+  failureReason: string | null;
+  diagnostics: string[];
+  instanceLog: ComputeInstanceLogDiagnostics;
 }
 
 export interface ComputeLedgerEntry {

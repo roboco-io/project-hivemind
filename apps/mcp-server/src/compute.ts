@@ -167,6 +167,22 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
                 .max(1000),
             })
             .optional(),
+          verifierInputs: z
+            .strictObject({
+              s3Prefix: z.string().min(1).max(512),
+              digest: hex64.optional(),
+              files: z
+                .array(
+                  z.strictObject({
+                    path: z.string().min(1).max(512),
+                    sha256: hex64,
+                    sizeBytes: z.number().int().min(1).max(50_000_000_000),
+                  }),
+                )
+                .min(1)
+                .max(1000),
+            })
+            .optional(),
         }),
         releasePolicy: z.strictObject({
           mode: z.enum(['hf_release', 's3_artifact_only']),
@@ -270,6 +286,25 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     async ({ jobId: id }, extra) => run(() => api(`/api/compute/jobs/${encodeURIComponent(id)}/publish-release`, extra.signal, {})),
+  );
+
+  server.registerTool(
+    'hivemind_compute_diagnostics',
+    {
+      title: 'HIVEMIND Spot 컴퓨팅 작업 진단 로그 조회',
+      description:
+        '종료·실패한 컴퓨팅 작업의 산출물 또는 인스턴스 스테이징 경로에서 민감 정보를 제거한 diagnostics/instance.log와 최초 오류 줄 요약을 조회합니다. 로그가 없으면 없는 상태를 명시합니다.',
+      inputSchema: z.strictObject({
+        jobId,
+        maxBytes: z.number().int().min(1_024).max(65_536).optional(),
+      }),
+      annotations: readOnly,
+    },
+    async ({ jobId: id, maxBytes }, extra) =>
+      run(() => {
+        const qs = maxBytes !== undefined ? `?maxBytes=${maxBytes}` : '';
+        return api(`/api/compute/jobs/${encodeURIComponent(id)}/diagnostics${qs}`, extra.signal);
+      }),
   );
 
   server.registerTool(

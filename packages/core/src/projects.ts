@@ -83,7 +83,7 @@ export const PROJECT_TEMPLATE_PRESETS: Record<ProjectTemplateId, ProjectTemplate
     compute: {
       allowedRegions: ['ap-northeast-2', 'us-east-2'],
       autoPublishHfRepoPrefixes: [],
-      credentialPurposes: ['spot-placement-read', 'project-inputs-upload', 'project-artifacts-read'],
+      credentialPurposes: ['spot-placement-read', 'project-inputs-upload', 'project-verifier-inputs-upload', 'project-artifacts-read'],
       maxLifetimeMs: 28_800_000, // 8h
     },
     defaultTokenScopes: ['compute:read', 'compute:write', 'delivery:read', 'collab:read', 'collab:write', 'autonomy:read', 'credentials:issue', 'notifications:send', 'dashboard:write'],
@@ -104,7 +104,15 @@ export const PROJECT_TEMPLATE_PRESETS: Record<ProjectTemplateId, ProjectTemplate
     compute: {
       allowedRegions: ['ap-northeast-2', 'us-east-2', 'us-east-1', 'us-west-2', 'ap-northeast-1'],
       autoPublishHfRepoPrefixes: [],
-      credentialPurposes: ['spot-placement-read', 'project-inputs-upload', 'project-artifacts-read', 'model-inputs-upload', 'model-artifacts-read'],
+      credentialPurposes: [
+        'spot-placement-read',
+        'project-inputs-upload',
+        'project-verifier-inputs-upload',
+        'project-artifacts-read',
+        'model-inputs-upload',
+        'model-verifier-inputs-upload',
+        'model-artifacts-read',
+      ],
       maxLifetimeMs: 86_400_000, // 24h
       includeLegacyModelsPrefix: true,
     },
@@ -147,7 +155,7 @@ export const PROJECT_TEMPLATE_PRESETS: Record<ProjectTemplateId, ProjectTemplate
     compute: {
       allowedRegions: ['ap-northeast-2', 'us-east-2'],
       autoPublishHfRepoPrefixes: [],
-      credentialPurposes: ['spot-placement-read', 'project-inputs-upload', 'project-artifacts-read'],
+      credentialPurposes: ['spot-placement-read', 'project-inputs-upload', 'project-verifier-inputs-upload', 'project-artifacts-read'],
       maxLifetimeMs: 28_800_000,
     },
     defaultTokenScopes: ['compute:read', 'compute:write', 'delivery:read', 'collab:read', 'collab:write', 'credentials:issue', 'notifications:send', 'dashboard:write'],

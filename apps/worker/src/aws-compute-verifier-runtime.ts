@@ -18,6 +18,8 @@ export interface ComputeReleaseVerificationInput {
   expectedManifestDigest: string;
   releaseCheckCommand: string[];
   inputs?: Pick<ComputeInputSpec, 's3Prefix' | 'files'>;
+  /** Pinned verifier-only inputs (never readable by the training instance). */
+  verifierInputs?: Pick<ComputeInputSpec, 's3Prefix' | 'files'>;
   s3: S3ObjectPort;
   workRoot?: string;
   timeoutMs?: number;
@@ -84,8 +86,9 @@ export async function runComputeReleaseVerification(input: ComputeReleaseVerific
   try {
     const artifactDir = join(workspace, 'artifacts');
     const inputsDir = join(workspace, 'inputs');
+    const verifierInputsDir = join(workspace, 'verifier-inputs');
     const homeDir = join(workspace, 'home');
-    await Promise.all([mkdir(artifactDir), mkdir(inputsDir), mkdir(homeDir)]);
+    await Promise.all([mkdir(artifactDir), mkdir(inputsDir), mkdir(verifierInputsDir), mkdir(homeDir)]);
 
     for (const file of receipt.files) {
       const relative = safeRelativePath(file.path, 'artifact path');
@@ -107,12 +110,26 @@ export async function runComputeReleaseVerification(input: ComputeReleaseVerific
       await mkdir(dirname(target), { recursive: true });
       await writeFile(target, bytes);
     }
+    for (const file of input.verifierInputs?.files ?? []) {
+      const relative = safeRelativePath(file.path, 'verifier input path');
+      const bytes = await input.s3.getObject(
+        `${input.verifierInputs!.s3Prefix.replace(/\/+$/, '')}/${relative}`,
+        file.sha256,
+      );
+      if (bytes.byteLength !== file.sizeBytes || createHash('sha256').update(bytes).digest('hex') !== file.sha256.toLowerCase()) {
+        throw new Error(`Pinned verifier input ${relative} does not match the approved specification`);
+      }
+      const target = join(verifierInputsDir, relative);
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, bytes);
+    }
 
     const env: NodeJS.ProcessEnv = {
       ...processEnvironment(homeDir),
       HIVEMIND_JOB_ID: input.jobId,
       HIVEMIND_ARTIFACT_DIR: artifactDir,
       HIVEMIND_INPUTS_DIR: inputsDir,
+      ...(input.verifierInputs ? { HIVEMIND_VERIFIER_INPUTS_DIR: verifierInputsDir } : {}),
       HIVEMIND_MANIFEST_DIGEST: expectedDigest,
     };
     const timeoutMs = input.timeoutMs ?? 900_000;
@@ -120,7 +137,8 @@ export async function runComputeReleaseVerification(input: ComputeReleaseVerific
       input.runCheck ??
       ((command, options) =>
         runProcess(command, { cwd: options.cwd, env: options.env, timeoutMs: options.timeoutMs, signal: AbortSignal.timeout(options.timeoutMs + 5_000), maxOutputBytes: 256_000 }));
-    const evidence = await run(input.releaseCheckCommand, { cwd: inputsDir, env, timeoutMs });
+    const checkCwd = input.verifierInputs && !input.inputs ? verifierInputsDir : inputsDir;
+    const evidence = await run(input.releaseCheckCommand, { cwd: checkCwd, env, timeoutMs });
 
     const passed = evidence.status === 'passed' && evidence.exitCode === 0;
     const outputTail = `${evidence.stdout}\n${evidence.stderr}`.trim().slice(-1500);
@@ -135,6 +153,7 @@ export async function runComputeReleaseVerification(input: ComputeReleaseVerific
         artifactFileCount: receipt.files.length,
         artifactBytes: totalBytes,
         pinnedInputFileCount: input.inputs?.files.length ?? 0,
+        pinnedVerifierInputFileCount: input.verifierInputs?.files.length ?? 0,
       },
       summary:
         `Independent verifier ran ${JSON.stringify(input.releaseCheckCommand).slice(0, 300)}: ${evidence.status}` +
@@ -149,7 +168,7 @@ export async function runComputeReleaseVerification(input: ComputeReleaseVerific
 
 export function decodeComputeReleaseVerificationSpec(base64: string): Pick<
   ComputeReleaseVerificationInput,
-  'jobId' | 'artifactPrefix' | 'expectedManifestDigest' | 'releaseCheckCommand' | 'inputs'
+  'jobId' | 'artifactPrefix' | 'expectedManifestDigest' | 'releaseCheckCommand' | 'inputs' | 'verifierInputs'
 > {
   const parsed = JSON.parse(Buffer.from(base64, 'base64').toString('utf8')) as Record<string, unknown>;
   const command = parsed.releaseCheckCommand;
@@ -168,11 +187,19 @@ export function decodeComputeReleaseVerificationSpec(base64: string): Pick<
   if (inputs !== undefined && (typeof inputs?.s3Prefix !== 'string' || !Array.isArray(inputs.files))) {
     throw new Error('Malformed pinned inputs in compute release verification spec');
   }
+  const verifierInputs = parsed.verifierInputs as ComputeReleaseVerificationInput['verifierInputs'] | undefined;
+  if (
+    verifierInputs !== undefined &&
+    (typeof verifierInputs?.s3Prefix !== 'string' || !Array.isArray(verifierInputs.files))
+  ) {
+    throw new Error('Malformed pinned verifierInputs in compute release verification spec');
+  }
   return {
     jobId: parsed.jobId,
     artifactPrefix: parsed.artifactPrefix,
     expectedManifestDigest: parsed.expectedManifestDigest,
     releaseCheckCommand: command as string[],
     ...(inputs ? { inputs: { s3Prefix: inputs.s3Prefix, files: inputs.files } } : {}),
+    ...(verifierInputs ? { verifierInputs: { s3Prefix: verifierInputs.s3Prefix, files: verifierInputs.files } } : {}),
   };
 }

@@ -39,8 +39,10 @@ export type ProjectTokenScope = (typeof PROJECT_TOKEN_SCOPES)[number];
 export const PROJECT_CREDENTIAL_PURPOSES = [
   'spot-placement-read',
   'project-inputs-upload',
+  'project-verifier-inputs-upload',
   'project-artifacts-read',
   'model-inputs-upload',
+  'model-verifier-inputs-upload',
   'model-artifacts-read',
 ] as const;
 

@@ -10,8 +10,10 @@ import { DomainError } from './store.js';
 export const AGENT_CREDENTIAL_PURPOSES = [
   'spot-placement-read',
   'project-inputs-upload',
+  'project-verifier-inputs-upload',
   'project-artifacts-read',
   'model-inputs-upload',
+  'model-verifier-inputs-upload',
   'model-artifacts-read',
 ] as const;
 export type AgentCredentialPurpose = (typeof AGENT_CREDENTIAL_PURPOSES)[number];
@@ -185,14 +187,17 @@ export function planAgentCredentials(
     };
   } else {
     workloadId = resolveWorkloadId(input);
-    const isUpload = typed === 'project-inputs-upload' || typed === 'model-inputs-upload';
-    const isProjectScopedPurpose = typed === 'project-inputs-upload' || typed === 'project-artifacts-read';
+    const isVerifierUpload = typed === 'project-verifier-inputs-upload' || typed === 'model-verifier-inputs-upload';
+    const isUpload = typed === 'project-inputs-upload' || typed === 'model-inputs-upload' || isVerifierUpload;
+    const isProjectScopedPurpose =
+      typed === 'project-inputs-upload' || typed === 'project-verifier-inputs-upload' || typed === 'project-artifacts-read';
+    const subdir = isVerifierUpload ? 'verifier-inputs' : isUpload ? 'inputs' : 'runs';
     if (isProjectScopedPurpose) {
       const effectiveProject = projectId ?? DEFAULT_PROJECT_ID;
       projectId = effectiveProject;
-      s3Prefix = `projects/${effectiveProject}/${workloadId}/${isUpload ? 'inputs' : 'runs'}/`;
+      s3Prefix = `projects/${effectiveProject}/${workloadId}/${subdir}/`;
     } else {
-      s3Prefix = `models/${workloadId}/${isUpload ? 'inputs' : 'runs'}/`;
+      s3Prefix = `models/${workloadId}/${subdir}/`;
     }
     if (projectScope) {
       const prefixAllowed = projectScope.allowedPrefixes.some((allowed) => s3Prefix!.startsWith(allowed));

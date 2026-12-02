@@ -112,6 +112,44 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
     },
   );
 
+  app.get<{ Params: { id: string }; Querystring: { maxBytes?: string } }>(
+    '/api/compute/jobs/:id/diagnostics',
+    { onRequest: canReadCompute },
+    async (request) => {
+      const job = await assertJobVisibleToPrincipal(request.params.id, request);
+      const parsedMax = request.query.maxBytes !== undefined ? Number(request.query.maxBytes) : undefined;
+      const maxBytes = parsedMax !== undefined && Number.isFinite(parsedMax) ? parsedMax : undefined;
+      if (orchestrator) {
+        return orchestrator.getJobDiagnostics(job.id, {
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          signal: AbortSignal.timeout(20_000),
+        });
+      }
+      return {
+        jobId: job.id,
+        projectId: job.projectId,
+        workloadId: job.workloadId,
+        status: job.status,
+        waitReason: job.waitReason,
+        instanceId: job.instance?.instanceId ?? null,
+        instanceState: job.instance?.state ?? null,
+        failureReason: job.failureReason,
+        diagnostics: [...job.diagnostics],
+        instanceLog: {
+          available: false,
+          source: null,
+          s3Key: null,
+          checkedPaths: [],
+          sizeBytes: null,
+          truncated: false,
+          firstErrorLine: null,
+          content: null,
+          message: 'S3 diagnostics log reader is not configured on this Control Plane.',
+        },
+      };
+    },
+  );
+
   app.post<{ Body: CreateComputeJob }>(
     '/api/compute/jobs',
     { onRequest: canWriteCompute, bodyLimit: 131072 },
@@ -137,6 +175,9 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
         assertProjectComputePrefix(project, body.compute.s3ArtifactPrefix);
         if (body.compute.inputs?.s3Prefix) {
           assertProjectComputePrefix(project, body.compute.inputs.s3Prefix);
+        }
+        if (body.compute.verifierInputs?.s3Prefix) {
+          assertProjectComputePrefix(project, body.compute.verifierInputs.s3Prefix);
         }
         const requestedRegions = [body.compute.region, ...(body.compute.candidateRegions ?? [])];
         assertProjectRegions(project, requestedRegions);

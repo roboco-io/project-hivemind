@@ -137,7 +137,12 @@ export function computeInputsDigest(s3Prefix: string, files: ComputeInputFile[])
   return sha256Hex(JSON.stringify({ version: 1, s3Prefix: cleanPrefix, files: normalized }));
 }
 
-function allowedInputRoots(projectId: string, workloadId: string, allowedPrefixes?: readonly string[]): string[] {
+function allowedInputRoots(
+  projectId: string,
+  workloadId: string,
+  allowedPrefixes?: readonly string[],
+  subdir: 'inputs' | 'verifier-inputs' = 'inputs',
+): string[] {
   const roots: string[] = [];
   const candidates =
     allowedPrefixes && allowedPrefixes.length > 0
@@ -147,7 +152,7 @@ function allowedInputRoots(projectId: string, workloadId: string, allowedPrefixe
         : [`projects/${projectId}/`, 'models/'];
   for (const prefix of candidates) {
     const clean = prefix.replace(/^\/+|\/+$/g, '');
-    roots.push(`${clean}/${workloadId}/inputs`);
+    roots.push(`${clean}/${workloadId}/${subdir}`);
   }
   return [...new Set(roots)];
 }
@@ -155,22 +160,29 @@ function allowedInputRoots(projectId: string, workloadId: string, allowedPrefixe
 export function validateComputeInputSpec(
   raw: Omit<ComputeInputSpec, 'digest'> & { digest?: string },
   workloadId: string,
-  options: { projectId?: string; allowedPrefixes?: readonly string[] } = {},
+  options: {
+    projectId?: string;
+    allowedPrefixes?: readonly string[];
+    subdir?: 'inputs' | 'verifier-inputs';
+    fieldName?: string;
+  } = {},
 ): ComputeInputSpec {
+  const field = options.fieldName ?? 'compute.inputs';
+  const subdir = options.subdir ?? 'inputs';
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new DomainError('compute.inputs must be an object', 400);
+    throw new DomainError(`${field} must be an object`, 400);
   }
-  const s3Prefix = normalizeRelativePath(raw.s3Prefix, 'compute.inputs.s3Prefix');
-  const roots = allowedInputRoots(options.projectId ?? DEFAULT_PROJECT_ID, workloadId, options.allowedPrefixes);
+  const s3Prefix = normalizeRelativePath(raw.s3Prefix, `${field}.s3Prefix`);
+  const roots = allowedInputRoots(options.projectId ?? DEFAULT_PROJECT_ID, workloadId, options.allowedPrefixes, subdir);
   const matchesRoot = roots.some((root) => s3Prefix === root || s3Prefix.startsWith(`${root}/`));
   if (!matchesRoot) {
-    throw new DomainError(`compute.inputs.s3Prefix must start with one of: ${roots.map((r) => `${r}/`).join(', ')}`, 400);
+    throw new DomainError(`${field}.s3Prefix must start with one of: ${roots.map((r) => `${r}/`).join(', ')}`, 400);
   }
   const computedDigest = computeInputsDigest(s3Prefix, raw.files);
   if (raw.digest !== undefined) {
-    const provided = text(raw.digest, 'compute.inputs.digest', 64).toLowerCase();
+    const provided = text(raw.digest, `${field}.digest`, 64).toLowerCase();
     if (provided !== computedDigest) {
-      throw new DomainError('compute.inputs.digest does not match input files SHA-256 manifest', 400);
+      throw new DomainError(`${field}.digest does not match input files SHA-256 manifest`, 400);
     }
   }
   const files = [...raw.files]
@@ -322,8 +334,13 @@ export function validateComputeSpec(
   }
   const s3ArtifactPrefix = normalizeRelativePath(spec.s3ArtifactPrefix, 'compute.s3ArtifactPrefix');
   const projectId = options.projectId ?? DEFAULT_PROJECT_ID;
-  if (s3ArtifactPrefix.split('/').includes('inputs') || s3ArtifactPrefix.startsWith('staging/')) {
-    throw new DomainError('compute.s3ArtifactPrefix must not overlap inputs/ or staging/', 400);
+  const artifactSegments = s3ArtifactPrefix.split('/');
+  if (
+    artifactSegments.includes('inputs') ||
+    artifactSegments.includes('verifier-inputs') ||
+    s3ArtifactPrefix.startsWith('staging/')
+  ) {
+    throw new DomainError('compute.s3ArtifactPrefix must not overlap inputs/, verifier-inputs/, or staging/', 400);
   }
   const allowedPrefixes =
     options.allowedS3Prefixes && options.allowedS3Prefixes.length > 0
@@ -346,12 +363,24 @@ export function validateComputeSpec(
     throw new DomainError(`compute.s3ArtifactPrefix must start with one of: ${expected}`, 400);
   }
 
+  const resolvedWorkload = workloadId ?? s3ArtifactPrefix.split('/')[1] ?? 'workload';
   const inputs =
     spec.inputs === undefined
       ? undefined
-      : validateComputeInputSpec(spec.inputs, workloadId ?? s3ArtifactPrefix.split('/')[1] ?? 'workload', {
+      : validateComputeInputSpec(spec.inputs, resolvedWorkload, {
           projectId,
           allowedPrefixes: options.allowedS3Prefixes,
+          subdir: 'inputs',
+          fieldName: 'compute.inputs',
+        });
+  const verifierInputs =
+    spec.verifierInputs === undefined
+      ? undefined
+      : validateComputeInputSpec(spec.verifierInputs, resolvedWorkload, {
+          projectId,
+          allowedPrefixes: options.allowedS3Prefixes,
+          subdir: 'verifier-inputs',
+          fieldName: 'compute.verifierInputs',
         });
   const workloadClass =
     spec.workloadClass === undefined ? undefined : text(spec.workloadClass, 'compute.workloadClass', 64);
@@ -377,6 +406,7 @@ export function validateComputeSpec(
     ...(spec.rootVolumeGb !== undefined ? { rootVolumeGb: spec.rootVolumeGb } : {}),
     s3ArtifactPrefix,
     ...(inputs ? { inputs } : {}),
+    ...(verifierInputs ? { verifierInputs } : {}),
   };
 }
 
@@ -459,6 +489,12 @@ export function computeJobApprovalFingerprint(spec: {
         ...(spec.compute.rootVolumeGb !== undefined ? { rootVolumeGb: spec.compute.rootVolumeGb } : {}),
         ...(spec.compute.inputs
           ? { inputsS3Prefix: spec.compute.inputs.s3Prefix, inputsDigest: spec.compute.inputs.digest }
+          : {}),
+        ...(spec.compute.verifierInputs
+          ? {
+              verifierInputsS3Prefix: spec.compute.verifierInputs.s3Prefix,
+              verifierInputsDigest: spec.compute.verifierInputs.digest,
+            }
           : {}),
       },
       releasePolicy: spec.releasePolicy,

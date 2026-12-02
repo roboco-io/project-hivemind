@@ -116,9 +116,13 @@ export async function restoreFromGitBundle(
   baseCommit: string,
   targetDir: string,
   signal: AbortSignal,
+  baseBranch = 'main',
 ): Promise<void> {
   if (!HEX64.test(expectedBundleSha256)) throw new Error('Invalid expectedBundleSha256');
   if (!HEX40.test(baseCommit)) throw new Error('Invalid baseCommit');
+  if (!/^[A-Za-z0-9][A-Za-z0-9_./-]{0,119}$/.test(baseBranch) || baseBranch.includes('..')) {
+    throw new Error('Invalid baseBranch');
+  }
   const actual = await sha256File(bundlePath);
   if (actual.sha256 !== expectedBundleSha256.toLowerCase()) {
     throw new Error('Git bundle SHA-256 verification failed');
@@ -133,6 +137,10 @@ export async function restoreFromGitBundle(
       // Fallback when bundle exposes a pinned ref instead of raw commit advertisement.
       await git(targetDir, ['fetch', '-q', bundlePath, 'refs/hivemind-bundles/*:refs/hivemind/*'], signal, env);
     });
+    // Expose verified baseCommit on both refs/hivemind/base and refs/remotes/origin/<baseBranch> (default main)
+    // so repo-local tooling checking `origin/main` ancestry works deterministically without network access.
+    await git(targetDir, ['update-ref', 'refs/hivemind/base', commit], signal, env);
+    await git(targetDir, ['update-ref', `refs/remotes/origin/${baseBranch}`, commit], signal, env);
     await git(targetDir, ['checkout', '-q', '--detach', commit], signal, env);
     const head = (await git(targetDir, ['rev-parse', 'HEAD'], signal, env)).stdout.trim().toLowerCase();
     if (head !== commit) throw new Error('Restored bundle HEAD does not match pinned baseCommit');
