@@ -23,8 +23,10 @@ test('SNS notifications carry a channel attribute: urgent kinds for every subscr
   assert.deepEqual(await notifier.notify({ kind: 'release_published', subject: 'Released\nmodel', message: 'ok with secret-token-value-1234567890' }), { messageId: 'm-1' });
   await notifier.notify({ kind: 'budget_exhausted', subject: 'Budget', message: 'cap reached' });
   await notifier.notify({ kind: 'improvement_proposed', subject: 'Proposal', message: 'plans/improvements/x.md' });
-  assert.deepEqual(hosts, ['sns.us-east-2.amazonaws.com', 'sns.us-east-2.amazonaws.com', 'sns.us-east-2.amazonaws.com']);
+  await notifier.notify({ kind: 'auto_merge_conflict', subject: 'Conflict', message: 'task cancelled' });
+  assert.deepEqual(hosts, Array(4).fill('sns.us-east-2.amazonaws.com'));
   assert.equal(bodies[2]!.get('MessageAttributes.entry.1.Value.StringValue'), 'email');
+  assert.equal(bodies[3]!.get('MessageAttributes.entry.1.Value.StringValue'), 'email');
   assert.equal(bodies[0]!.get('TopicArn'), TOPIC);
   assert.equal(bodies[0]!.get('MessageAttributes.entry.1.Value.StringValue'), 'email');
   assert.equal(bodies[1]!.get('MessageAttributes.entry.1.Value.StringValue'), 'urgent');

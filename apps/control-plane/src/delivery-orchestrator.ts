@@ -8,14 +8,14 @@ import type { LaunchEcsWorkloadInput } from '../../../packages/adapters/src/aws-
 import type { MultiRegionLaunchInput } from '../../../packages/adapters/src/aws-multi-region-driver.js';
 import type { S3ObjectPort } from '../../../packages/adapters/src/aws-s3-artifacts.js';
 import type { SpotPlacementFeedPort } from '../../../packages/adapters/src/spot-placement-feed.js';
-import { publishVerifiedDraftPr, type GitHubDraftPrPort } from '../../../packages/adapters/src/draft-pr-publisher.js';
+import { isMergeConflictError, publishVerifiedDraftPr, type GitHubDraftPrPort } from '../../../packages/adapters/src/draft-pr-publisher.js';
 import { pathsInPatch, touchedProtectedPaths, type DeliveryStore } from '../../../packages/core/src/delivery.js';
 import { selectOptimalSpotPlacement } from '../../../packages/core/src/multi-region.js';
 import { DomainError } from '../../../packages/core/src/store.js';
 
 export interface DeliveryOrchestratorOptions {
   /** Best-effort notification (issue #20). */
-  notify?: (kind: 'auto_merge_refused', subject: string, message: string) => Promise<void>;
+  notify?: (kind: 'auto_merge_refused' | 'auto_merge_conflict', subject: string, message: string) => Promise<void>;
   /** Called after an auto-merge was refused; the periodic trigger uses it to stop itself. */
   onAutoMergeRefused?: (task: DeliveryTask, reason: string) => Promise<void>;
   store: DeliveryStore;
@@ -335,6 +335,9 @@ export class DeliveryOrchestrator {
    * Auto-merge (issue #20): merges a verified Draft PR into the base branch unless the change touches a
    * protected path. A refusal is recorded, reported, and handed to `onAutoMergeRefused` (which stops the
    * periodic trigger) so a change to a safety mechanism never lands without a person.
+   *
+   * A merge conflict with the base branch is different: another change landed first, so the task is
+   * cancelled, its PR is closed, and the trigger keeps running to try again from the new base branch.
    */
   private async autoMerge(task: DeliveryTask, patch: string, github: GitHubDraftPrPort, signal: AbortSignal): Promise<DeliveryTask> {
     const refuse = async (reason: string, touched: string[] = []) => {
@@ -354,8 +357,30 @@ export class DeliveryOrchestrator {
       );
       return await this.options.store.recordAutoMerge(task.id, { outcome: 'merged', mergeCommitSha });
     } catch (error) {
+      if (isMergeConflictError(error)) return this.cancelConflicted(task, github, signal);
       return refuse(`GitHub merge failed: ${error instanceof Error ? error.message.slice(0, 300) : String(error)}`);
     }
+  }
+
+  private async cancelConflicted(task: DeliveryTask, github: GitHubDraftPrPort, signal: AbortSignal): Promise<DeliveryTask> {
+    const reason = 'The pull request conflicts with the base branch; another change landed first.';
+    await this.options.store.recordAutoMerge(task.id, { outcome: 'refused', reason });
+    const cancelled = await this.options.store.cancel(task.id, `${reason} The trigger runs again from the new base branch.`);
+    let closeError: string | null = null;
+    if (github.closePullRequest && task.publication) {
+      try {
+        await github.closePullRequest({ repository: task.delivery.repository, prNumber: task.publication.prNumber, branchName: task.publication.branchName }, signal);
+      } catch (error) {
+        closeError = (error instanceof Error ? error.message : String(error)).slice(0, 200);
+      }
+    }
+    console.log(JSON.stringify({ event: 'hivemind.delivery.auto_merge_conflict', taskId: task.id, prNumber: task.publication?.prNumber ?? null, closeError }));
+    await this.options.notify?.(
+      'auto_merge_conflict',
+      `HIVEMIND auto-merge conflict: ${task.delivery.repository}`,
+      `Task ${task.id} (${task.publication?.prUrl ?? ''}) conflicted with the base branch and was cancelled. The trigger stays enabled.${closeError ? ` The PR could not be closed: ${closeError}` : ''}`,
+    );
+    return cancelled;
   }
 
   /** Stores and logs why a publication failed, without secrets; returns the still-verified task. */

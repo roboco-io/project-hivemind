@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DeliveryOrchestrator } from '../apps/control-plane/src/delivery-orchestrator.js';
-import type { GitHubDraftPrPort } from '../packages/adapters/src/draft-pr-publisher.js';
+import { MergeConflictError, type GitHubDraftPrPort } from '../packages/adapters/src/draft-pr-publisher.js';
 import { createGitHubDraftPrPort } from '../packages/adapters/src/github-draft-pr.js';
 import type { CreateDeliveryTask, DeliveryTask } from '../packages/contracts/src/delivery.js';
 import { DeliveryStore, computeAcceptanceTestDigest, pathsInPatch, touchedProtectedPaths, validateDeliveryPolicy } from '../packages/core/src/delivery.js';
@@ -258,4 +258,90 @@ test('an operator retries a refused auto-merge; a protected-path change is never
       assert.equal(merges, mergesBefore, 'no merge call for a protected-path change');
     }
   }
+});
+
+test('a merge conflict cancels the task, closes its PR and leaves the trigger running', async () => {
+  const store = new DeliveryStore(':memory:', Date.now, [REPO]);
+  const task = await published(store);
+  const closed: unknown[] = [];
+  const github: GitHubDraftPrPort = {
+    async publishDraftPr() { throw new Error('unused'); },
+    async mergePullRequest() { throw new MergeConflictError(); },
+    async closePullRequest(request) { closed.push(request); },
+  };
+  const { autoMerge, notes, refusals } = orchestrator(store, github);
+  const result = await autoMerge(task, patchTouching('plans/a.md'));
+  assert.equal(result.status, 'cancelled');
+  assert.match(result.cancelReason ?? '', /conflicts with the base branch/);
+  assert.equal(result.autoMerge?.outcome, 'refused');
+  assert.deepEqual(refusals, [], 'the trigger is not stopped');
+  assert.deepEqual(closed, [{ repository: REPO, prNumber: 7, branchName: task.publication!.branchName }]);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0]!, /^auto_merge_conflict:/);
+
+  // A PR that cannot be closed still leaves the task cancelled and the trigger running.
+  const store2 = new DeliveryStore(':memory:', Date.now, [REPO]);
+  const task2 = await published(store2);
+  const failing: GitHubDraftPrPort = { ...github, async closePullRequest() { throw new Error('HTTP 403'); } };
+  const second = orchestrator(store2, failing);
+  assert.equal((await second.autoMerge(task2, patchTouching('plans/a.md'))).status, 'cancelled');
+  assert.deepEqual(second.refusals, []);
+});
+
+test('the GitHub client reports a conflict only when GitHub says the PR is dirty, and closes a PR with its branch', async () => {
+  for (const when of ['before', 'after'] as const) {
+    let lookups = 0;
+    const github = createGitHubDraftPrPort(
+      {
+        token: 'ghs_test',
+        retryDelayMs: 0,
+        fetchImpl: (async (url: string) => {
+          const path = new URL(String(url)).pathname;
+          if (path.endsWith('/pulls/7')) {
+            lookups += 1;
+            const dirty = when === 'before' || lookups > 1;
+            return Response.json({ node_id: 'PR_1', draft: false, state: 'open', head: { sha: HEAD }, mergeable_state: dirty ? 'dirty' : 'unknown' });
+          }
+          return Response.json({ message: 'Pull Request is not mergeable' }, { status: 405 });
+        }) as typeof fetch,
+      },
+      { async createIsolatedBranchCommit() { throw new Error('unused'); } },
+    );
+    await assert.rejects(github.mergePullRequest!({ repository: REPO, prNumber: 7, expectedHeadSha: HEAD, title: 't' }, AbortSignal.timeout(5000)), MergeConflictError, when);
+  }
+  // A 405 without a conflict stays an ordinary failure.
+  const blocked = createGitHubDraftPrPort(
+    {
+      token: 'ghs_test',
+      retryDelayMs: 0,
+      fetchImpl: (async (url: string) => {
+        const path = new URL(String(url)).pathname;
+        if (path.endsWith('/pulls/7')) return Response.json({ node_id: 'PR_1', draft: false, state: 'open', head: { sha: HEAD }, mergeable_state: 'blocked' });
+        return Response.json({ message: 'Required status check is expected' }, { status: 405 });
+      }) as typeof fetch,
+    },
+    { async createIsolatedBranchCommit() { throw new Error('unused'); } },
+  );
+  await assert.rejects(
+    blocked.mergePullRequest!({ repository: REPO, prNumber: 7, expectedHeadSha: HEAD, title: 't' }, AbortSignal.timeout(5000)),
+    (error: unknown) => !(error instanceof MergeConflictError) && /HTTP 405: Required status check/.test(String(error)),
+  );
+
+  const requests: { method: string; path: string; body: unknown }[] = [];
+  const closer = createGitHubDraftPrPort(
+    {
+      token: 'ghs_test',
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        requests.push({ method: init?.method ?? 'GET', path: new URL(String(url)).pathname, body: init?.body ? JSON.parse(String(init.body)) : null });
+        return init?.method === 'DELETE' ? new Response(null, { status: 204 }) : Response.json({ state: 'closed' });
+      }) as typeof fetch,
+    },
+    { async createIsolatedBranchCommit() { throw new Error('unused'); } },
+  );
+  await closer.closePullRequest!({ repository: REPO, prNumber: 7, branchName: 'hivemind/autonomy/dlv-1-r1' }, AbortSignal.timeout(5000));
+  assert.deepEqual(requests, [
+    { method: 'PATCH', path: `/repos/${REPO}/pulls/7`, body: { state: 'closed' } },
+    { method: 'DELETE', path: `/repos/${REPO}/git/refs/heads/hivemind/autonomy/dlv-1-r1`, body: null },
+  ]);
+  await assert.rejects(closer.closePullRequest!({ repository: REPO, prNumber: 7, branchName: '../main' }, AbortSignal.timeout(5000)), /Invalid branch name/);
 });

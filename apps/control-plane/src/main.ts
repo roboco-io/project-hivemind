@@ -176,7 +176,7 @@ function createAwsDeliveryOrchestratorFactory(port: number, extraRedactSecrets: 
       store,
       s3,
       ecs,
-      ...(notifications ? { notify: (kind: 'auto_merge_refused', subject: string, message: string) => notifications.sendQuietly(kind, subject, message) } : {}),
+      ...(notifications ? { notify: (kind: 'auto_merge_refused' | 'auto_merge_conflict', subject: string, message: string) => notifications.sendQuietly(kind, subject, message) } : {}),
       onAutoMergeRefused: async (task, reason) => { await autonomyHooks.onAutoMergeRefused?.(task, reason); },
       spotFeed,
       defaultRoutingPolicy,

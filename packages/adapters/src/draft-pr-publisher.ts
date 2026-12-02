@@ -32,6 +32,27 @@ export interface GitHubDraftPrPort {
    * Optional: without it auto-merge is refused.
    */
   mergePullRequest?(request: { repository: string; prNumber: number; expectedHeadSha: string; title: string }, signal: AbortSignal): Promise<{ mergeCommitSha: string }>;
+  /**
+   * Closes a pull request that will not be merged and deletes its branch. Optional; used after a merge
+   * conflict so a cancelled task leaves no open PR behind.
+   */
+  closePullRequest?(request: { repository: string; prNumber: number; branchName: string }, signal: AbortSignal): Promise<void>;
+}
+
+/**
+ * Thrown by `mergePullRequest` when GitHub reports that the pull request conflicts with its base branch
+ * (`mergeable_state` is `dirty`). Another change reached the base branch first; the worker did nothing wrong.
+ */
+export class MergeConflictError extends Error {
+  readonly code = 'merge_conflict';
+  constructor(message = 'The pull request conflicts with its base branch') {
+    super(message);
+    this.name = 'MergeConflictError';
+  }
+}
+
+export function isMergeConflictError(error: unknown): boolean {
+  return error instanceof MergeConflictError || (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'merge_conflict');
 }
 
 export interface PublishDraftPrOptions {

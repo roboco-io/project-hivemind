@@ -1,4 +1,4 @@
-import type { GitHubDraftPrPort, GitHubDraftPrRequest, GitHubDraftPrResponse } from './draft-pr-publisher.js';
+import { MergeConflictError, type GitHubDraftPrPort, type GitHubDraftPrRequest, type GitHubDraftPrResponse } from './draft-pr-publisher.js';
 
 export interface GitHubDraftPrClientConfig {
   /** Wait before the one retry of a failed ready-for-review or merge call. Default: 3 seconds. */
@@ -54,9 +54,10 @@ export function createGitHubDraftPrPort(
       const prUrl = `${apiOrigin}/repos/${request.repository}/pulls/${request.prNumber}`;
       const pr = await fetchImpl(prUrl, { headers, redirect: 'error', signal: timeout() });
       if (!pr.ok) throw new Error(`GitHub pull request lookup failed with HTTP ${pr.status}`);
-      const data = (await pr.json()) as { node_id?: string; draft?: boolean; state?: string; head?: { sha?: string } };
+      const data = (await pr.json()) as { node_id?: string; draft?: boolean; state?: string; head?: { sha?: string }; mergeable_state?: string };
       if (data.state !== 'open') throw new Error('Pull request is not open');
       if ((data.head?.sha ?? '').toLowerCase() !== request.expectedHeadSha.toLowerCase()) throw new Error('Pull request head moved after verification');
+      if (data.mergeable_state === 'dirty') throw new MergeConflictError();
       // GitHub sometimes fails these calls for a moment (a GraphQL error with HTTP 200, a 5xx, or a 405 while
       // it is still computing mergeability). Each call is retried once; the reason GitHub gave is kept.
       const retryDelayMs = config.retryDelayMs ?? 3_000;
@@ -99,11 +100,36 @@ export function createGitHubDraftPrPort(
         mergedBody = (await merged.json().catch(() => null)) as { merged?: boolean; sha?: string; message?: string } | null;
         if (merged.ok || !(merged.status >= 500 || merged.status === 405)) break;
       }
+      if (mergeStatus === 405 || mergeStatus === 409) {
+        // GitHub answers 405 for several reasons; only a conflict with the base branch is reported as one.
+        const again = await fetchImpl(prUrl, { headers, redirect: 'error', signal: timeout() }).catch(() => null);
+        const state = again?.ok ? ((await again.json().catch(() => null)) as { mergeable_state?: string } | null)?.mergeable_state : undefined;
+        if (state === 'dirty') throw new MergeConflictError();
+      }
       if (mergeStatus < 200 || mergeStatus >= 300 || mergedBody?.merged !== true || !/^[a-f0-9]{40}$/i.test(mergedBody.sha ?? '')) {
         const why = typeof mergedBody?.message === 'string' ? `: ${mergedBody.message.slice(0, 200)}` : '';
         throw new Error(`GitHub merge failed with HTTP ${mergeStatus}${why}`);
       }
       return { mergeCommitSha: mergedBody.sha!.toLowerCase() };
+    },
+
+    async closePullRequest(request, signal) {
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(request.repository)) throw new Error('Invalid GitHub repository format');
+      if (!Number.isSafeInteger(request.prNumber) || request.prNumber < 1) throw new Error('Invalid pull request number');
+      if (!/^[A-Za-z0-9._/-]+$/.test(request.branchName) || request.branchName.includes('..')) throw new Error('Invalid branch name');
+      const timeout = () => AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+      const closed = await fetchImpl(`${apiOrigin}/repos/${request.repository}/pulls/${request.prNumber}`, {
+        method: 'PATCH',
+        headers,
+        redirect: 'error',
+        body: JSON.stringify({ state: 'closed' }),
+        signal: timeout(),
+      });
+      if (!closed.ok) throw new Error(`GitHub could not close the pull request (HTTP ${closed.status})`);
+      const ref = request.branchName.split('/').map(encodeURIComponent).join('/');
+      const deleted = await fetchImpl(`${apiOrigin}/repos/${request.repository}/git/refs/heads/${ref}`, { method: 'DELETE', headers, redirect: 'error', signal: timeout() });
+      // 422 means the branch is already gone.
+      if (!deleted.ok && deleted.status !== 422) throw new Error(`GitHub could not delete the branch (HTTP ${deleted.status})`);
     },
 
     async publishDraftPr(request: GitHubDraftPrRequest, signal: AbortSignal): Promise<GitHubDraftPrResponse> {

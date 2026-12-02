@@ -15,6 +15,7 @@ export const NOTIFICATION_KINDS = {
   budget_exhausted: { urgent: true },
   loop_stopped: { urgent: true },
   auto_merge_refused: { urgent: true },
+  auto_merge_conflict: { urgent: false },
 } as const;
 export type NotificationKind = keyof typeof NOTIFICATION_KINDS;
 
