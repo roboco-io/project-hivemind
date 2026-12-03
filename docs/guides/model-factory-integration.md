@@ -2,6 +2,44 @@
 
 이 문서는 외부 운영 프로젝트(`roboco-io/silicon-model-factory` 등)가 HIVEMIND AWS 단일 경로(`ap-northeast-2` Hub + `us-east-2` Spoke)에 연결해 **조사·문서 Draft PR(Part A)**과 **GPU 스팟 학습·평가·Hugging Face 공개(Part B)**를 실행하는 방법을 정리한다.
 
+## 역할 경계: HIVEMIND와 서비스
+
+이 절에서 "서비스"는 HIVEMIND에 학습 작업을 등록하는 프로젝트를 뜻한다. 현재는 Silicon Model Factory(SMF)가 유일한 서비스다.
+
+경계의 기준은 하나다. **서비스는 무엇을 어떤 환경에서 실행하고 무엇을 합격으로 볼지를 정한다. HIVEMIND는 그 요청을 승인받은 한도 안에서, 어느 리전에서든 같은 방식으로 실행하고 기록한다.** HIVEMIND는 학습 내용을 해석하지 않고, 서비스는 인스턴스·네트워크·예산 장부를 직접 다루지 않는다. 한도처럼 양쪽이 함께 걸리는 항목은 값을 서비스가 요청에 적고, HIVEMIND가 그 값을 집행한다.
+
+| 항목 | 서비스가 정한다 | HIVEMIND가 한다 |
+| --- | --- | --- |
+| 학습 환경 | 머신 이미지(`compute.amiId`, `compute.amiSsmParameter`, `compute.regionOverrides[<리전>].amiId`), Python 패키지와 버전 | 서비스가 적은 이미지를 그대로 기동한다. 이미지 안의 내용은 검사하지 않는다 |
+| 학습 내용 | 학습 코드, 데이터, 하이퍼파라미터, 입력 묶음(`compute.inputs`) | 입력의 존재·크기·해시를 기동 전에 검증하고 인스턴스에 전달한다 |
+| 자원 요구 | 인스턴스 유형, 대체 유형을 끌지 여부, 후보 리전을 좁힐지 여부 | 리전·AZ·서브넷 시도 순서를 정하고, 용량이 없으면 다음 후보와 대체 유형을 시도한다. 서비스가 적지 않으면 등록된 전체 리전과 기본 대체 유형을 채운다 |
+| 비용 한도 | 시간당 가격 상한, 총비용 상한, 최대 수명의 값 | 가격 상한을 스팟 최고가로 걸고, 예산을 예약·정산하고, 수명이 지난 인스턴스를 종료한다(TTL Guard) |
+| 네트워크와 권한 | 없음 | 리전별 서브넷·보안 그룹, 인스턴스 역할, 인스턴스별 쓰기 범위(`staging/`), 에이전트용 단기 자격 증명 |
+| 승인 | 요청 내용(승인 지문의 대상) | 지문 계산, 승인·취소 절차, 승인 뒤 내용 변경 거절 |
+| 합격 판정 | 공개 전 검사 스크립트, 기준 모델, 합격 기준 | 그 스크립트를 독립 검증기에서 격리 실행하고, 산출물을 영수증과 대조하고, 결과를 기록한다 |
+| 공개 | 공개 대상과 공개 범위 | 공개 승인 절차와 공개 실행. 공개 토큰은 Control Plane만 가진다 |
+| 실패 뒤 처리 | 다시 시도할지, 무엇을 바꿔 시도할지 | 실패 사유와 인스턴스 진단 로그를 남긴다. 자동으로 다시 시도하지 않는다 |
+
+**실패는 원인이 속한 쪽이 고친다.** 작업의 `failureReason`으로 구분한다.
+
+| 실패 사유 | 고치는 쪽 | 설명 |
+| --- | --- | --- |
+| `No Spot capacity for ...` | 서비스(요청 범위), HIVEMIND(배치 로직) | HIVEMIND는 허용된 리전·유형·가격 안에서만 시도한다. 가격 상한이 대체 유형의 시세보다 낮거나 대체를 껐으면 서비스가 요청을 넓힌다. 등록된 리전과 서브넷 자체가 부족하면 HIVEMIND 운영자가 넓힌다 |
+| `AMI lookup failed`, `InvalidAMIID` | 서비스 | 서비스가 적은 이미지가 그 리전에 없다. HIVEMIND는 그 리전을 건너뛴다 |
+| 학습 스크립트 오류(패키지 버전, `import` 실패 등) | 서비스 | 인스턴스 진단 로그(`staging/<역할 ID>:<인스턴스 ID>/diagnostics/instance.log`)에 남는다 |
+| `Release check failed` | 서비스 | 기준 모델 미달, 산출물 누락처럼 서비스가 정한 검사의 결과다 |
+| `Spot instance termination` | 없음 | AWS가 인스턴스를 회수했다. 다시 시도할지는 서비스가 정한다 |
+| 입력 검증 실패, 예산 초과, 승인 지문 불일치 | 서비스 | 요청이 등록된 한도나 승인 내용과 맞지 않는다 |
+
+**HIVEMIND가 하지 않는 것.** PyTorch나 패키지를 설치하지 않는다. 인스턴스 유형과 이미지가 맞는지(예: GPU 이미지를 CPU 인스턴스에 쓰는 경우) 검사하지 않는다. 컨테이너 이미지를 실행하지 않는다(학습 스크립트는 인스턴스의 호스트 환경에서 실행된다). 검사 결과를 해석해 합격 기준을 바꾸지 않는다.
+
+**서비스가 하지 않는 것.** EC2 인스턴스를 직접 기동하거나 종료하지 않는다. 예산 장부와 공개 토큰에 접근하지 않는다. 승인 절차를 건너뛰지 않는다.
+
+**아직 경계대로 동작하지 않는 부분 (2026-12-03 확인).**
+
+- 리전 레지스트리에 기본 AMI가 남아 있다. 이미지를 적지 않은 작업이 다른 리전에서 뜰 수 있게 하는 값이며, PyTorch가 없는 기본(base) 이미지다. 서비스는 이 값에 기대지 말고 `compute.amiSsmParameter`나 `regionOverrides`로 이미지를 적는다.
+- 2026-12-03 02:30Z 이후 SMF의 학습 작업이 프로젝트 `default`로 등록되고 있다. 그래서 프로젝트 `silicon-model-factory`에 건 허용 리전과 예산 한도가 이 작업들에 적용되지 않는다. 원인은 확인하지 않았다.
+
 ## 1. 배포된 AWS 구성 및 비밀 격리
 
 | 리소스 | 위치 / 이름 | 접근 주체 |
@@ -157,7 +195,7 @@ AWS가 용량을 회수하면 Control Plane 작업은 2분 전에 SIGTERM을 받
 
 `compute.fallbackInstanceTypes`(1-4개)에는 대체 인스턴스 유형을 적는다. Control Plane은 먼저 `compute.instanceType`으로 모든 후보 리전과 서브넷을 시도한다. 모두 용량 부족이면 대체 유형을 적힌 순서대로 같은 방식으로 시도한다. 유형마다 배치 점수로 리전 순서를 다시 정한다. `maxHourlyPriceUsd`와 `maxTotalCostMicros`는 모든 유형에 똑같이 적용되므로, 가장 비싼 유형에 맞춰 적는다. 실제로 기동한 유형은 작업의 `instance.instanceType`에 남는다. 작업이 이 필드를 적지 않으면 Control Plane이 등록할 때 채운다. 채우는 값은 같은 크기의 다른 GPU 계열이다: `g4dn`은 `g6`, `g5` 순서, `g6`은 `g5`, `g5`는 `g6`. GPU 메모리가 더 작은 유형으로는 넘어가지 않는다(`g4dn`은 16GB, `g5`와 `g6`은 24GB). GPU가 아닌 유형에는 채우지 않는다. 대체 유형의 스팟 가격이 `maxHourlyPriceUsd`보다 높으면 AWS가 거절하고 Control Plane은 다음 후보로 넘어가므로, 요청자가 정한 시간당 비용 상한은 그대로 지켜진다. 대체 유형을 쓰지 않으려면 빈 배열을 적는다.
 
-배포 스크립트(`scripts/aws-deploy-hub.sh`)가 레지스트리에 넣는 기본 AMI는 PyTorch 2.6이 들어 있는 Deep Learning AMI(`oss-nvidia-driver-gpu-pytorch-2.6-amazon-linux-2023`)다. 2026-12-03까지는 PyTorch가 없는 기본(base) AMI였고, 그래서 주 리전이 아닌 곳에서 뜬 인스턴스는 작업이 적은 AMI와 Python 환경이 달랐다. 다른 버전은 `HIVEMIND_MF_AMI_SSM_PARAMETER`로 정한다.
+배포 스크립트(`scripts/aws-deploy-hub.sh`)가 레지스트리에 넣는 기본 AMI는 GPU 드라이버만 들어 있는 기본(base) Deep Learning AMI(`base-oss-nvidia-driver-gpu-amazon-linux-2023`)다. PyTorch는 들어 있지 않다. 학습 이미지는 서비스가 정하기 때문이다(위 "역할 경계" 절). 2026-12-03 하루 동안은 PyTorch 2.6 이미지를 기본값으로 썼고, SMF가 모든 요청에 `compute.amiSsmParameter`를 적는 것을 확인한 뒤 되돌렸다. 다른 값은 `HIVEMIND_MF_AMI_SSM_PARAMETER`로 정한다.
 
 Hub 리전(서울)의 레지스트리 항목은 Hub 스택이 채운다. 서브넷은 Hub VPC의 공개 서브넷이고, 보안 그룹은 학습 전용 그룹(`ModelFactoryTrainingSecurityGroupId`, 인바운드 없음, 아웃바운드 HTTPS만)이다. 이 그룹은 Control Plane 포트로 나갈 수 없다.
 
