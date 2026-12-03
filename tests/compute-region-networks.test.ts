@@ -368,3 +368,48 @@ test('a job that names no candidate regions gets every region the registry can l
     await projects.close();
   }
 });
+
+test("a job that names another region's AMI in its primary region launches there with the registry's AMI", async () => {
+  // 2026-12-03: SMF named ap-northeast-2 as the region and kept the us-east-2 AMI ID; the launch ended
+  // with InvalidAMIID.NotFound and no other region was tried.
+  const store = new ComputeStore(':memory:');
+  const ec2 = fakeEc2();
+  const launch = ec2.port.launchSpotInstance.bind(ec2.port);
+  ec2.port.launchSpotInstance = async (input, signal) => {
+    if (input.amiId === 'ami-0123456789abcdef0' && input.region !== 'us-east-2') {
+      ec2.launches.push(input);
+      throw new Error("AWS EC2 RunInstances failed (InvalidAMIID.NotFound): The image id '[ami-0123456789abcdef0]' does not exist");
+    }
+    return launch(input, signal);
+  };
+  const attempts: string[] = [];
+  const networks = (seoul: object) => ({
+    'ap-northeast-2': { subnetIds: ['subnet-0aaaaaaaaaaaaaaa1', 'subnet-0aaaaaaaaaaaaaaa2'], ...seoul },
+    'us-east-2': { subnetIds: ['subnet-0bedc9f4179d6205f'] },
+  });
+  try {
+    const orchestrator = new ComputeOrchestrator({
+      store, ec2: ec2.port, s3: emptyS3,
+      onPlacementAttempt: (a) => void attempts.push(`${a.region}:${a.outcome}`),
+      regionNetworks: networks({ amiSsmParameter: DLAMI_PARAM }),
+      amiResolver: { async resolveAmiId() { return 'ami-0bbbbbbbbbbbbbbb2'; } },
+    });
+    const job = await store.create(jobInput({ region: 'ap-northeast-2', candidateRegions: ['ap-northeast-2', 'us-east-2'] }));
+    const launched = await orchestrator.approveAndLaunch(job.id, job.approvalFingerprint, 'ok');
+    assert.equal(launched.status, 'running', launched.failureReason ?? '');
+    assert.equal(launched.instance?.region, 'ap-northeast-2');
+    assert.equal(launched.instance?.amiId, 'ami-0bbbbbbbbbbbbbbb2');
+    assert.deepEqual(attempts, ['ap-northeast-2:ami_not_in_region', 'ap-northeast-2:launched']);
+    assert.equal(ec2.launches.at(-1)!.subnetId, ec2.launches[0]!.subnetId, 'the same subnet is tried again with the registry AMI');
+
+    // Without a registry AMI the region is skipped once and the next region is tried.
+    ec2.launches.length = 0;
+    const bare = new ComputeOrchestrator({ store, ec2: ec2.port, s3: emptyS3, regionNetworks: networks({}) });
+    const job2 = await store.create(jobInput({ region: 'ap-northeast-2', candidateRegions: ['ap-northeast-2', 'us-east-2'], s3ArtifactPrefix: 'models/smf-tiny-v1/run-ami2' }));
+    const second = await bare.approveAndLaunch(job2.id, job2.approvalFingerprint, 'ok');
+    assert.equal(second.status, 'running', second.failureReason ?? '');
+    assert.deepEqual(ec2.launches.map((l) => l.region), ['ap-northeast-2', 'us-east-2']);
+  } finally {
+    await store.close();
+  }
+});

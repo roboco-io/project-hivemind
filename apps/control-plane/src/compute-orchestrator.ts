@@ -120,7 +120,7 @@ export interface PlacementAttemptRecord {
   region: string;
   subnetId?: string;
   amiId?: string;
-  outcome: 'launched' | 'capacity_failover' | 'ami_lookup_failed' | 'fatal';
+  outcome: 'launched' | 'capacity_failover' | 'ami_lookup_failed' | 'ami_not_in_region' | 'fatal';
   detail?: string;
 }
 
@@ -488,7 +488,9 @@ export class ComputeOrchestrator {
             }
           }
 
-          for (const subnetId of orderedSubnets) {
+          let registryAmiTried = false;
+          for (let subnetIndex = 0; subnetIndex < orderedSubnets.length; subnetIndex += 1) {
+            const subnetId = orderedSubnets[subnetIndex];
             try {
               const launched = await this.options.ec2.launchSpotInstance(
                 {
@@ -532,6 +534,32 @@ export class ComputeOrchestrator {
               const msg = attemptError instanceof Error ? attemptError.message : String(attemptError);
               const code = /\(([A-Za-z.]+)\)/.exec(msg)?.[1] ?? msg.slice(0, 80);
               attemptErrors.push(`${typeLabel}${target.region}${subnetId ? `/${subnetId}` : ''}: ${code}`);
+              if (/InvalidAMIID/i.test(msg)) {
+                // An AMI ID belongs to one region. A job that names another region's AMI gets the registry's
+                // AMI for this region; without one, this region is skipped and the next one is tried.
+                this.reportPlacementAttempt({
+                  jobId: approved.id,
+                  region: target.region,
+                  ...(subnetId ? { subnetId } : {}),
+                  amiId,
+                  outcome: 'ami_not_in_region',
+                  detail: msg,
+                });
+                let registryAmi: string | undefined;
+                if (!registryAmiTried) {
+                  registryAmiTried = true;
+                  registryAmi = defaults?.amiId;
+                  if (!registryAmi && defaults?.amiSsmParameter && this.options.amiResolver) {
+                    registryAmi = await this.options.amiResolver.resolveAmiId(target.region, defaults.amiSsmParameter, signal).catch(() => undefined);
+                  }
+                }
+                if (registryAmi && registryAmi !== amiId) {
+                  amiId = registryAmi;
+                  subnetIndex -= 1;
+                  continue;
+                }
+                break;
+              }
               const failover = /InsufficientInstanceCapacity|SpotMaxPriceTooLow|Unsupported|MaxSpotInstanceCountExceeded/i.test(msg);
               this.reportPlacementAttempt({
                 jobId: approved.id,
