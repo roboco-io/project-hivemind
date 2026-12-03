@@ -21,6 +21,7 @@ import {
   type ProjectStore,
 } from '../../../packages/core/src/projects.js';
 import { DomainError } from '../../../packages/core/src/store.js';
+import { defaultFallbackInstanceTypes } from '../../../packages/core/src/compute-placement.js';
 import {
   getPrincipal,
   requireOperator,
@@ -194,7 +195,17 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
       }
 
       const candidateRegions = defaultRegions.length ? [...new Set([body.compute.region, ...defaultRegions])].slice(0, 10) : [];
-      const compute = candidateRegions.length > 1 ? { ...body.compute, candidateRegions } : body.compute;
+      // A job that names no fallback types gets the same size in the other GPU families. Its price cap
+      // still bounds what may launch. An empty list in the request means no fallback.
+      const fallbackInstanceTypes =
+        orchestrator && body.compute && body.compute.fallbackInstanceTypes === undefined && typeof body.compute.instanceType === 'string'
+          ? defaultFallbackInstanceTypes(body.compute.instanceType)
+          : [];
+      const compute = {
+        ...body.compute,
+        ...(candidateRegions.length > 1 ? { candidateRegions } : {}),
+        ...(fallbackInstanceTypes.length ? { fallbackInstanceTypes } : {}),
+      };
       const created = await store.create(
         { ...body, compute, ...(targetProjectId ? { projectId: targetProjectId } : {}) },
         policyContext,

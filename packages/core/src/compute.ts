@@ -291,8 +291,8 @@ export function validateComputeSpec(
   }
   let fallbackInstanceTypes: string[] | undefined;
   if (spec.fallbackInstanceTypes !== undefined) {
-    if (!Array.isArray(spec.fallbackInstanceTypes) || spec.fallbackInstanceTypes.length === 0 || spec.fallbackInstanceTypes.length > 4) {
-      throw new DomainError('compute.fallbackInstanceTypes must contain 1..4 EC2 instance types', 400);
+    if (!Array.isArray(spec.fallbackInstanceTypes) || spec.fallbackInstanceTypes.length > 4) {
+      throw new DomainError('compute.fallbackInstanceTypes must contain at most 4 EC2 instance types', 400);
     }
     fallbackInstanceTypes = [...new Set(spec.fallbackInstanceTypes.map((t) => {
       const clean = text(t, 'compute.fallbackInstanceTypes[]', 40).toLowerCase();

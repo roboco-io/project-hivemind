@@ -325,7 +325,7 @@ test('a fallback instance type is tried in every region after the first type fou
     assert.match(failed.failureReason!, /No Spot capacity for g4dn\.xlarge, g6\.xlarge in 4 placement attempt\(s\)/);
     assert.match(failed.failureReason!, /g6\.xlarge us-east-1\/subnet-067ecf91041a44411: InsufficientInstanceCapacity/);
 
-    await assert.rejects(store.create(jobInput({ fallbackInstanceTypes: [] })), /1\.\.4/);
+    await assert.rejects(store.create(jobInput({ fallbackInstanceTypes: ['a.b', 'c.d', 'e.f', 'g.h', 'i.j'] })), /at most 4/);
     await assert.rejects(store.create(jobInput({ fallbackInstanceTypes: ['not a type'] })), /Invalid fallback/);
   } finally {
     await store.close();
@@ -355,6 +355,13 @@ test('a job that names no candidate regions gets every region the registry can l
   try {
     assert.deepEqual((await post({ region: 'us-east-1' })).compute.candidateRegions, ['us-east-1', 'us-east-2', 'us-west-2'], 'the named region stays first');
     assert.deepEqual((await post({ candidateRegions: ['us-east-2'], s3ArtifactPrefix: 'models/smf-tiny-v1/run-pinned' })).compute.candidateRegions, ['us-east-2'], 'a listed set pins the job');
+    // Fallback types: filled when the request names none, kept when it names some, absent when it sends [].
+    assert.deepEqual((await post({ s3ArtifactPrefix: 'models/smf-tiny-v1/run-f1' })).compute.fallbackInstanceTypes, ['g6.xlarge'], 'g5 falls back to g6');
+    assert.deepEqual((await post({ instanceType: 'g4dn.2xlarge', s3ArtifactPrefix: 'models/smf-tiny-v1/run-f2' })).compute.fallbackInstanceTypes, ['g6.2xlarge', 'g5.2xlarge']);
+    assert.deepEqual((await post({ instanceType: 'g6.xlarge', s3ArtifactPrefix: 'models/smf-tiny-v1/run-f3' })).compute.fallbackInstanceTypes, ['g5.xlarge'], 'never a type with less GPU memory');
+    assert.equal((await post({ instanceType: 'c7i.4xlarge', s3ArtifactPrefix: 'models/smf-tiny-v1/run-f4' })).compute.fallbackInstanceTypes, undefined, 'no default for CPU types');
+    assert.equal((await post({ fallbackInstanceTypes: [], s3ArtifactPrefix: 'models/smf-tiny-v1/run-f5' })).compute.fallbackInstanceTypes, undefined, 'an empty list opts out');
+    assert.deepEqual((await post({ fallbackInstanceTypes: ['g4dn.xlarge'], s3ArtifactPrefix: 'models/smf-tiny-v1/run-f6' })).compute.fallbackInstanceTypes, ['g4dn.xlarge']);
   } finally {
     await app.close();
     await store.close();

@@ -11,6 +11,22 @@ export const PLACEMENT_TREND_WINDOW_HOURS = 72;
 export const PLACEMENT_MAX_FEED_AGE_HOURS = 24;
 
 /** The regions a compute job may launch in: its own region first, then its candidate regions. */
+/**
+ * GPU families that can stand in for each other at the same size. A fallback never has less GPU memory
+ * than the requested type (g4dn has 16 GB; g5 and g6 have 24 GB), so a job that fits keeps fitting.
+ */
+const GPU_FALLBACK_FAMILIES: Record<string, string[]> = { g4dn: ['g6', 'g5'], g6: ['g5'], g5: ['g6'] };
+
+/**
+ * Fallback instance types for a job that names none: the same size in the other GPU families.
+ * Empty for any other type. The job's hourly price cap still applies, so a dearer type is skipped.
+ */
+export function defaultFallbackInstanceTypes(instanceType: string): string[] {
+  const [family, size] = instanceType.toLowerCase().split('.');
+  if (!family || !size) return [];
+  return (GPU_FALLBACK_FAMILIES[family] ?? []).map((other) => `${other}.${size}`);
+}
+
 export function computeCandidateRegions(compute: Pick<ComputeSpec, 'region' | 'candidateRegions'>): string[] {
   return [...new Set([compute.region, ...(compute.candidateRegions ?? [])])];
 }

@@ -155,7 +155,7 @@ AWS가 용량을 회수하면 Control Plane 작업은 2분 전에 SIGTERM을 받
 
 작업이 `compute.candidateRegions`를 적지 않으면, Control Plane은 등록할 때 후보 리전을 채운다. 후보는 작업의 `compute.region`과, 레지스트리에 서브넷이 등록된 모든 리전이다. 프로젝트 작업이면 그 프로젝트의 허용 리전 안으로 줄인다. 채운 목록은 작업에 저장되고 `approvalFingerprint`에 들어간다. 한 리전에서만 실행하려면 `candidateRegions`에 그 리전 하나만 적는다. 이렇게 하는 이유는 2026-12-02에 `compute.region` 하나만 적은 학습 요청 15건이 그 리전의 스팟 용량 부족으로 다른 리전을 시도하지 못하고 실패했기 때문이다.
 
-`compute.fallbackInstanceTypes`(1-4개)에는 대체 인스턴스 유형을 적는다. Control Plane은 먼저 `compute.instanceType`으로 모든 후보 리전과 서브넷을 시도한다. 모두 용량 부족이면 대체 유형을 적힌 순서대로 같은 방식으로 시도한다. 유형마다 배치 점수로 리전 순서를 다시 정한다. `maxHourlyPriceUsd`와 `maxTotalCostMicros`는 모든 유형에 똑같이 적용되므로, 가장 비싼 유형에 맞춰 적는다. 실제로 기동한 유형은 작업의 `instance.instanceType`에 남는다.
+`compute.fallbackInstanceTypes`(1-4개)에는 대체 인스턴스 유형을 적는다. Control Plane은 먼저 `compute.instanceType`으로 모든 후보 리전과 서브넷을 시도한다. 모두 용량 부족이면 대체 유형을 적힌 순서대로 같은 방식으로 시도한다. 유형마다 배치 점수로 리전 순서를 다시 정한다. `maxHourlyPriceUsd`와 `maxTotalCostMicros`는 모든 유형에 똑같이 적용되므로, 가장 비싼 유형에 맞춰 적는다. 실제로 기동한 유형은 작업의 `instance.instanceType`에 남는다. 작업이 이 필드를 적지 않으면 Control Plane이 등록할 때 채운다. 채우는 값은 같은 크기의 다른 GPU 계열이다: `g4dn`은 `g6`, `g5` 순서, `g6`은 `g5`, `g5`는 `g6`. GPU 메모리가 더 작은 유형으로는 넘어가지 않는다(`g4dn`은 16GB, `g5`와 `g6`은 24GB). GPU가 아닌 유형에는 채우지 않는다. 대체 유형의 스팟 가격이 `maxHourlyPriceUsd`보다 높으면 AWS가 거절하고 Control Plane은 다음 후보로 넘어가므로, 요청자가 정한 시간당 비용 상한은 그대로 지켜진다. 대체 유형을 쓰지 않으려면 빈 배열을 적는다.
 
 Hub 리전(서울)의 레지스트리 항목은 Hub 스택이 채운다. 서브넷은 Hub VPC의 공개 서브넷이고, 보안 그룹은 학습 전용 그룹(`ModelFactoryTrainingSecurityGroupId`, 인바운드 없음, 아웃바운드 HTTPS만)이다. 이 그룹은 Control Plane 포트로 나갈 수 없다.
 

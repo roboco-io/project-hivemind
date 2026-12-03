@@ -50,7 +50,8 @@ export interface ComputeSpec {
   instanceType: string;
   /**
    * Other instance types to try, in order, when no candidate region has Spot capacity for `instanceType`.
-   * `maxHourlyPriceUsd` and `maxTotalCostMicros` apply to every type.
+   * `maxHourlyPriceUsd` and `maxTotalCostMicros` apply to every type. When omitted, the Control Plane fills
+   * the same size in the other GPU families at registration; an empty list means no fallback.
    */
   fallbackInstanceTypes?: string[];
   amiId: string;
