@@ -444,10 +444,20 @@ export class ComputeOrchestrator {
           const override = approved.compute.regionOverrides?.[target.region];
           const defaults = this.options.regionNetworks?.[target.region];
           const isPrimaryRegion = target.region === approved.compute.region;
-          let amiId = override?.amiId ?? (isPrimaryRegion ? approved.compute.amiId : undefined) ?? defaults?.amiId;
-          if (!amiId && defaults?.amiSsmParameter && this.options.amiResolver) {
+          // The job owns its image: its per-region AMI, then its own AMI in its own region, then its SSM
+          // parameter resolved in this region. The registry default is used only when the job names none.
+          const jobAmiParameter = approved.compute.amiSsmParameter;
+          let amiId = override?.amiId ?? (isPrimaryRegion ? approved.compute.amiId : undefined);
+          const jobNamedAmi = amiId !== undefined || jobAmiParameter !== undefined;
+          if (!jobNamedAmi) amiId = defaults?.amiId;
+          const lookupParameter = amiId ? undefined : jobAmiParameter ?? defaults?.amiSsmParameter;
+          if (!amiId && jobAmiParameter && !this.options.amiResolver) {
+            attemptErrors.push(`${typeLabel}${target.region}: AMI lookup failed: no AMI resolver is configured`);
+            continue;
+          }
+          if (!amiId && lookupParameter && this.options.amiResolver) {
             try {
-              amiId = await this.options.amiResolver.resolveAmiId(target.region, defaults.amiSsmParameter, signal);
+              amiId = await this.options.amiResolver.resolveAmiId(target.region, lookupParameter, signal);
             } catch (resolveError) {
               const msg = resolveError instanceof Error ? resolveError.message : String(resolveError);
               attemptErrors.push(`${typeLabel}${target.region}: AMI lookup failed: ${msg}`);
@@ -546,7 +556,9 @@ export class ComputeOrchestrator {
                   detail: msg,
                 });
                 let registryAmi: string | undefined;
-                if (!registryAmiTried) {
+                // A job that named this region's image itself does not get the registry image in its place.
+                const jobNamedHere = override?.amiId !== undefined || (!isPrimaryRegion && jobAmiParameter !== undefined);
+                if (!registryAmiTried && !jobNamedHere) {
                   registryAmiTried = true;
                   registryAmi = defaults?.amiId;
                   if (!registryAmi && defaults?.amiSsmParameter && this.options.amiResolver) {

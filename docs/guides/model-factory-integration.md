@@ -163,10 +163,18 @@ Hub 리전(서울)의 레지스트리 항목은 Hub 스택이 채운다. 서브�
 
 1. 작업의 `compute.regionOverrides[<리전>]`에 적힌 값.
 2. 대상 리전이 작업의 `compute.region`과 같으면 작업의 `amiId`, `subnetId`, `securityGroupIds`.
+   대상 리전이 다르고 작업에 `compute.amiSsmParameter`가 있으면, AMI는 그 파라미터를 대상 리전에서 읽은 값이다.
 3. 운영자가 Control Plane 환경 변수 `HIVEMIND_MF_REGION_NETWORKS_JSON`에 등록한 리전별 기본값.
 4. 위 값이 모두 없으면 작업의 최상위 `amiId`, `subnetId`, `securityGroupIds`(레지스트리 도입 전 동작).
 
-AMI ID는 리전마다 다르다. 위 순서로 정한 AMI를 대상 리전에서 찾을 수 없으면(`InvalidAMIID`), Control Plane은 레지스트리의 그 리전 AMI로 같은 서브넷을 한 번 다시 시도한다. 레지스트리에 AMI가 없으면 그 리전을 건너뛰고 다음 후보 리전을 시도한다. 2026-12-03에 `compute.region`을 서울로 적고 us-east-2의 AMI ID를 그대로 적은 작업 2건이 이 오류로 다른 리전을 시도하지 못하고 실패했다.
+**학습 이미지는 작업을 등록하는 서비스가 정한다.** AMI ID는 리전마다 다르므로, 여러 리전에서 뜰 수 있는 작업은 다음 둘 중 하나로 다른 리전의 이미지를 적는다. 둘 다 적으면 `regionOverrides`가 우선한다.
+
+- `compute.amiSsmParameter`: AWS가 소유한 공개 SSM 파라미터(`/aws/service/...`)의 이름. Control Plane은 `compute.region`이 아닌 리전에서 인스턴스를 기동하기 직전에 그 리전에서 이 파라미터를 읽어 AMI ID를 얻는다. `compute.region`에서는 `compute.amiId`를 쓴다. 파라미터 이름은 승인 지문에 들어간다. 계정 안의 파라미터 이름은 거절한다.
+- `compute.regionOverrides[<리전>].amiId`: 리전별 AMI ID. 서비스가 직접 만든 AMI처럼 공개 파라미터가 없는 이미지에 쓴다.
+
+작업이 둘 중 하나로 이미지를 적은 리전에서는 Control Plane이 레지스트리의 기본 AMI를 쓰지 않는다. 그 이미지를 조회하지 못하거나 리전에서 찾을 수 없으면 그 리전을 건너뛰고 다음 후보 리전을 시도한다. 레지스트리의 기본 AMI는 이미지를 적지 않은 작업을 위한 값이며, HIVEMIND는 그 안의 Python 환경이 작업과 맞는지 보장하지 않는다.
+
+작업이 이미지를 적지 않은 리전에서 AMI를 찾을 수 없으면(`InvalidAMIID`), Control Plane은 레지스트리의 그 리전 AMI로 같은 서브넷을 한 번 다시 시도한다. 레지스트리에 AMI가 없으면 그 리전을 건너뛰고 다음 후보 리전을 시도한다. 2026-12-03에 `compute.region`을 서울로 적고 us-east-2의 AMI ID를 그대로 적은 작업 2건이 이 오류로 다른 리전을 시도하지 못하고 실패했다.
 
 레지스트리는 리전 이름을 키로 하는 JSON 객체다. 각 항목에는 `subnetIds`, `securityGroupIds`, `amiId`, `amiSsmParameter`만 쓸 수 있다. `amiSsmParameter`는 AWS가 소유한 공개 SSM 파라미터(`/aws/service/...`)의 이름이며, Control Plane은 인스턴스를 기동하기 직전에 해당 리전에서 이 파라미터를 읽어 최신 AMI ID를 얻는다. 계정 안의 파라미터 이름은 거절한다. 허용 리전 밖의 리전, 모르는 필드, 형식이 틀린 ID가 하나라도 있으면 Control Plane은 레지스트리 전체를 거절하고 기동하지 않는다.
 

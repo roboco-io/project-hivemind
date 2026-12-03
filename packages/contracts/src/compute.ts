@@ -55,6 +55,12 @@ export interface ComputeSpec {
    */
   fallbackInstanceTypes?: string[];
   amiId: string;
+  /**
+   * Public SSM parameter (under `/aws/service/`) that names the job's image in every region. A region other
+   * than `region` resolves it to that region's AMI ID. `regionOverrides[region].amiId` wins over it, and it
+   * wins over the Control Plane's registry default. `amiId` stays the image for `region`.
+   */
+  amiSsmParameter?: string;
   maxLifetimeMs: number;
   maxHourlyPriceUsd: number;
   maxTotalCostMicros: number;

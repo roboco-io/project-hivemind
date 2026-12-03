@@ -142,6 +142,7 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
           instanceType: z.string().min(3).max(40),
           fallbackInstanceTypes: z.array(z.string().min(3).max(40)).max(4).optional(),
           amiId: z.string().regex(/^ami-[a-f0-9]{8,17}$/i),
+          amiSsmParameter: z.string().regex(/^\/aws\/service\/[A-Za-z0-9_.\-/]{1,480}$/).optional(),
           maxLifetimeMs: z.number().int().min(60_000).max(604_800_000),
           maxHourlyPriceUsd: z.number().positive().max(200),
           maxTotalCostMicros: z.number().int().min(1).max(10_000_000_000),

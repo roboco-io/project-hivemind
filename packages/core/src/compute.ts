@@ -39,6 +39,7 @@ const HEX64 = /^[a-f0-9]{64}$/i;
 const REGION_PATTERN = /^[a-z]{2}(?:-[a-z]+)+-\d$/;
 const AZ_ID_PATTERN = /^[a-z]{2,4}\d-az\d+$/;
 const AMI_PATTERN = /^ami-[a-f0-9]{8,17}$/;
+const PUBLIC_AMI_SSM_PARAMETER_PATTERN = /^\/aws\/service\/[A-Za-z0-9_.\-/]{1,480}$/;
 const INSTANCE_TYPE_PATTERN = /^[a-z][a-z0-9]{1,15}\.[a-z0-9]{1,16}$/;
 const INSTANCE_ID_PATTERN = /^i-[a-f0-9]{8,17}$/;
 const REPO_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
@@ -305,6 +306,13 @@ export function validateComputeSpec(
   if (!AMI_PATTERN.test(amiId)) {
     throw new DomainError(`Invalid EC2 amiId: ${spec.amiId}`, 400);
   }
+  let amiSsmParameter: string | undefined;
+  if (spec.amiSsmParameter !== undefined) {
+    amiSsmParameter = text(spec.amiSsmParameter, 'compute.amiSsmParameter', 512);
+    if (!PUBLIC_AMI_SSM_PARAMETER_PATTERN.test(amiSsmParameter) || amiSsmParameter.includes('..')) {
+      throw new DomainError('compute.amiSsmParameter must be a public SSM parameter under /aws/service/', 400);
+    }
+  }
   if (!Number.isSafeInteger(spec.maxLifetimeMs) || spec.maxLifetimeMs < 60_000 || spec.maxLifetimeMs > 604_800_000) {
     throw new DomainError('compute.maxLifetimeMs must be between 60000 (1m) and 604800000 (7d)', 400);
   }
@@ -408,6 +416,7 @@ export function validateComputeSpec(
     instanceType,
     ...(fallbackInstanceTypes ? { fallbackInstanceTypes } : {}),
     amiId,
+    ...(amiSsmParameter ? { amiSsmParameter } : {}),
     maxLifetimeMs: spec.maxLifetimeMs,
     maxHourlyPriceUsd: spec.maxHourlyPriceUsd,
     maxTotalCostMicros: spec.maxTotalCostMicros,
@@ -495,6 +504,7 @@ export function computeJobApprovalFingerprint(spec: {
         instanceType: spec.compute.instanceType,
         ...(spec.compute.fallbackInstanceTypes ? { fallbackInstanceTypes: spec.compute.fallbackInstanceTypes } : {}),
         amiId: spec.compute.amiId,
+        ...(spec.compute.amiSsmParameter ? { amiSsmParameter: spec.compute.amiSsmParameter } : {}),
         maxLifetimeMs: spec.compute.maxLifetimeMs,
         maxHourlyPriceUsd: spec.compute.maxHourlyPriceUsd,
         maxTotalCostMicros: spec.compute.maxTotalCostMicros,

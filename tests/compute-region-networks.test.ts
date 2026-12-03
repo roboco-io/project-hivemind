@@ -413,3 +413,85 @@ test("a job that names another region's AMI in its primary region launches there
     await store.close();
   }
 });
+
+test("a job's own SSM parameter names its image in other regions and wins over the registry default", async () => {
+  const store = new ComputeStore(':memory:', { globalBudgetCapMicros: 2_000_000 });
+  const JOB_PARAM = '/aws/service/deeplearning/ami/x86_64/oss-nvidia-driver-gpu-pytorch-2.6-amazon-linux-2023/latest/ami-id';
+  const ec2 = fakeEc2({ 'us-east-2': 'InsufficientInstanceCapacity' });
+  const lookups: string[] = [];
+  const orchestrator = new ComputeOrchestrator({
+    store,
+    ec2: ec2.port,
+    s3: emptyS3,
+    regionNetworks: {
+      'us-east-1': { subnetIds: ['subnet-067ecf91041a44411'], amiId: 'ami-0ccccccccccccccc3' },
+    },
+    amiResolver: {
+      async resolveAmiId(region, name) {
+        lookups.push(`${region} ${name}`);
+        return 'ami-0fffffffffffffff6';
+      },
+    },
+  });
+  try {
+    const job = await store.create(jobInput({ candidateRegions: ['us-east-2', 'us-east-1'], amiSsmParameter: JOB_PARAM }));
+    assert.equal(job.compute.amiSsmParameter, JOB_PARAM);
+    const launched = await orchestrator.approveAndLaunch(job.id, job.approvalFingerprint, 'ok');
+    assert.equal(launched.status, 'running', launched.failureReason ?? '');
+    // The primary region keeps the job's amiId; the other region uses the job's parameter, not the registry AMI.
+    assert.equal(ec2.launches[0]!.amiId, job.compute.amiId);
+    assert.equal(ec2.launches.at(-1)!.region, 'us-east-1');
+    assert.equal(ec2.launches.at(-1)!.amiId, 'ami-0fffffffffffffff6');
+    assert.deepEqual(lookups, [`us-east-1 ${JOB_PARAM}`]);
+
+    // The parameter is part of what the operator approves.
+    const otherStore = new ComputeStore(':memory:', { globalBudgetCapMicros: 2_000_000 });
+    try {
+      const same = await otherStore.create(jobInput({ candidateRegions: ['us-east-2', 'us-east-1'], amiSsmParameter: JOB_PARAM }));
+      assert.equal(same.approvalFingerprint, job.approvalFingerprint);
+    } finally {
+      await otherStore.close();
+    }
+    const otherStore2 = new ComputeStore(':memory:', { globalBudgetCapMicros: 2_000_000 });
+    try {
+      const without = await otherStore2.create(jobInput({ candidateRegions: ['us-east-2', 'us-east-1'] }));
+      assert.notEqual(without.approvalFingerprint, job.approvalFingerprint);
+    } finally {
+      await otherStore2.close();
+    }
+
+    await assert.rejects(
+      store.create(jobInput({ amiSsmParameter: '/my/private/parameter', s3ArtifactPrefix: 'models/smf-tiny-v1/run-job-param-3' })),
+      /public SSM parameter under \/aws\/service\//,
+    );
+  } finally {
+    await store.close();
+  }
+});
+
+test("a job's own image is not replaced by the registry image when it does not exist in the region", async () => {
+  const store = new ComputeStore(':memory:', { globalBudgetCapMicros: 2_000_000 });
+  const launches: Launch[] = [];
+  const ec2 = fakeEc2();
+  ec2.port.launchSpotInstance = async (input) => {
+    launches.push(input);
+    if (input.region === 'us-east-2') throw new Error('InsufficientInstanceCapacity');
+    throw new Error(`AWS EC2 RunInstances failed (InvalidAMIID.NotFound): The image id '[${input.amiId}]' does not exist`);
+  };
+  const orchestrator = new ComputeOrchestrator({
+    store,
+    ec2: ec2.port,
+    s3: emptyS3,
+    regionNetworks: { 'us-east-1': { subnetIds: ['subnet-067ecf91041a44411'], amiId: 'ami-0ccccccccccccccc3' } },
+  });
+  try {
+    const job = await store.create(
+      jobInput({ candidateRegions: ['us-east-2', 'us-east-1'], regionOverrides: { 'us-east-1': { amiId: 'ami-0ddddddddddddddd4' } } }),
+    );
+    const failed = await orchestrator.approveAndLaunch(job.id, job.approvalFingerprint, 'ok');
+    assert.equal(failed.status, 'failed');
+    assert.deepEqual(launches.filter((l) => l.region === 'us-east-1').map((l) => l.amiId), ['ami-0ddddddddddddddd4']);
+  } finally {
+    await store.close();
+  }
+});
