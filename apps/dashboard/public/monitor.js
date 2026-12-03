@@ -505,10 +505,14 @@
       signal: AbortSignal.timeout(timeoutMs),
     });
     let payload = null;
-    try {
-      payload = await response.json();
-    } catch {
-      payload = null;
+    let parseFailed = false;
+    if (response.status !== 204) {
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+        parseFailed = true;
+      }
     }
     if (!response.ok || response.redirected) {
       const msg =
@@ -518,6 +522,9 @@
       const err = new Error(msg);
       err.status = response.status;
       throw err;
+    }
+    if (parseFailed) {
+      throw new Error('응답 데이터(JSON)를 읽지 못했습니다. 연결이 불안정하거나 응답이 중간에 끊겼습니다.');
     }
     return payload;
   }
@@ -3394,7 +3401,7 @@
       let firstError = null;
       let usedSnapshot = false;
       try {
-        const snap = await monitorApi('/api/monitor/snapshot', undefined, 20000);
+        const snap = await monitorApi('/api/monitor/snapshot', undefined, 30000);
         const snapCompute = snap?.compute || snap?.modelFactory;
         if (snap && snap.health && snap.delivery && snapCompute && snap.collab) {
           usedSnapshot = true;
@@ -3483,7 +3490,11 @@
           ],
         ]) {
           try {
-            apply(await monitorApi(path, undefined, 15000));
+            const v = await monitorApi(path, undefined, 20000);
+            if (!v || typeof v !== 'object') {
+              throw new Error(path + ' 응답이 비어 있거나 올바르지 않습니다.');
+            }
+            apply(v);
           } catch (err) {
             firstError = firstError || err;
             if (err.status === 401) {

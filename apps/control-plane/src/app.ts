@@ -6,6 +6,8 @@ import {handleToolAuditApi} from './autonomous-tool-audit-api.js';
 import {createToolAuditStore} from '../../../packages/core/src/autonomous-tool-audit-sql.ts';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import Fastify, { type FastifyRequest, type FastifyReply } from 'fastify';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -32,12 +34,94 @@ import { registerAutonomyRoutes } from './autonomy-api.js';
 import type { AutonomyDispatcher } from './autonomy-dispatcher.js';
 import { AutonomyTriggerStore, type AutonomyTriggerRepository } from '../../../packages/core/src/autonomy-trigger.js';
 import type { DeliveryTask } from '../../../packages/contracts/src/delivery.js';
+import type { ComputeJob } from '../../../packages/contracts/src/compute.js';
 import type { DeliveryOrchestrator } from './delivery-orchestrator.js';
 import type { ComputeOrchestrator } from './compute-orchestrator.js';
 import type { CreateTask, RunResult, RepositoryPolicy, Provider, Runtime } from '../../../packages/contracts/src/index.js';
 import type { CloudControl } from '../../../packages/contracts/src/cloudflare.js';
 
 import {projectTeamResponse,type CloudWorkflowControl} from '../../../packages/contracts/src/workflow.js';
+
+const gzipAsync = promisify(gzip);
+
+/**
+ * Strips bulky per-file SHA-256 manifests and long historical blobs from delivery tasks inside
+ * `/api/monitor/snapshot` so 1,000+ autonomous tasks transfer in sub-second time over SSM tunnels
+ * while keeping every status, PR link, cost, placement, and approval record intact.
+ */
+function slimDeliveryTaskForMonitor(task: DeliveryTask): DeliveryTask {
+  return {
+    ...task,
+    instructions: task.instructions.length > 600 ? `${task.instructions.slice(0, 600)}…` : task.instructions,
+    acceptance: {
+      baseCommit: task.acceptance.baseCommit,
+      testCommand: task.acceptance.testCommand,
+      digest: task.acceptance.digest,
+      files: [],
+    },
+    delivery: {
+      mode: task.delivery.mode,
+      repository: task.delivery.repository,
+      baseBranch: task.delivery.baseBranch,
+      branchPrefix: task.delivery.branchPrefix,
+      autoMerge: task.delivery.autoMerge,
+    },
+    latestWorkerSummary:
+      task.latestWorkerSummary && task.latestWorkerSummary.length > 600
+        ? `${task.latestWorkerSummary.slice(0, 600)}…`
+        : task.latestWorkerSummary,
+    attestations: [],
+    latestAttestation: task.latestAttestation
+      ? {
+          ...task.latestAttestation,
+          summary:
+            task.latestAttestation.summary.length > 600
+              ? `${task.latestAttestation.summary.slice(0, 600)}…`
+              : task.latestAttestation.summary,
+        }
+      : null,
+    publication: task.publication
+      ? {
+          ...task.publication,
+          ...(task.publication.changeSummary
+            ? {
+                changeSummary: {
+                  ...task.publication.changeSummary,
+                  files: task.publication.changeSummary.files.slice(0, 20),
+                  workerSummary:
+                    task.publication.changeSummary.workerSummary.length > 600
+                      ? `${task.publication.changeSummary.workerSummary.slice(0, 600)}…`
+                      : task.publication.changeSummary.workerSummary,
+                },
+              }
+            : {}),
+        }
+      : null,
+  };
+}
+
+function slimComputeJobForMonitor(job: ComputeJob): ComputeJob {
+  const { inputs, verifierInputs, ...computeRest } = job.compute;
+  return {
+    ...job,
+    compute: {
+      ...computeRest,
+      ...(inputs ? { inputs: { s3Prefix: inputs.s3Prefix, digest: inputs.digest, files: [] } } : {}),
+      ...(verifierInputs ? { verifierInputs: { s3Prefix: verifierInputs.s3Prefix, digest: verifierInputs.digest, files: [] } } : {}),
+    },
+    receipt: job.receipt ? { ...job.receipt, files: [] } : null,
+    releaseAttestation: job.releaseAttestation
+      ? {
+          ...job.releaseAttestation,
+          summary:
+            job.releaseAttestation.summary.length > 800
+              ? `${job.releaseAttestation.summary.slice(0, 800)}…`
+              : job.releaseAttestation.summary,
+        }
+      : null,
+    diagnostics: job.diagnostics.length > 10 ? job.diagnostics.slice(-10) : job.diagnostics,
+  };
+}
 
 export interface AppOptions {
   /** Storage for ProjectStore. Default: SQLite at dbPath. */
@@ -238,6 +322,28 @@ export function buildApp(options: AppOptions = {}) {
     reply.header('content-security-policy',"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     reply.header('connection','close');
   });
+  // Compress sizable JSON/text/asset responses when the client accepts gzip (critical for SSM port-forward throughput).
+  app.addHook('onSend', async (request, reply, payload) => {
+    const accept = String(request.headers['accept-encoding'] ?? '');
+    if (!/\bgzip\b/i.test(accept) || reply.getHeader('content-encoding')) return payload;
+    const contentType = String(reply.getHeader('content-type') ?? '');
+    if (!/(?:json|text|javascript|css)/i.test(contentType)) return payload;
+    let raw: Buffer | null = null;
+    if (typeof payload === 'string') {
+      if (payload.length < 2048) return payload;
+      raw = Buffer.from(payload, 'utf8');
+    } else if (Buffer.isBuffer(payload)) {
+      if (payload.byteLength < 2048) return payload;
+      raw = payload;
+    } else {
+      return payload;
+    }
+    const compressed = await gzipAsync(raw, { level: 6 });
+    reply.header('content-encoding', 'gzip');
+    reply.header('vary', 'Accept-Encoding');
+    reply.removeHeader('content-length');
+    return compressed;
+  });
   app.setErrorHandler((error,request,reply) => {
     const path=new URL(request.url,'http://local').pathname;
     if ((path==='/v1/autonomous-tasks'||path.startsWith('/v1/autonomous-tasks/')||path===cloudPrefix||path.startsWith(cloudPrefix+'/')) && error instanceof Error && 'statusCode' in error && typeof error.statusCode==='number' && error.statusCode>=400 && error.statusCode<500) {
@@ -275,11 +381,13 @@ export function buildApp(options: AppOptions = {}) {
     ]);
     const projectBudgetCaps = Object.fromEntries(projectList.map((p) => [p.id, p.budget.computeBudgetCapMicros]));
     const computeLedger = await computeStore.ledger({ projectBudgetCaps });
+    const slimDeliveryTasks = deliveryTasks.map(slimDeliveryTaskForMonitor);
+    const slimComputeJobs = computeJobs.map(slimComputeJobForMonitor);
     return {
       health: { status: 'ok', mode: healthMode },
       projects: { storageBackend: projectStore.storageBackend, projects: projectList, events: projectEvents },
-      delivery: { storageBackend: deliveryStore.storageBackend, tasks: deliveryTasks, events: deliveryEvents },
-      compute: { storageBackend: computeStore.storageBackend, jobs: computeJobs, events: computeEvents, ledger: computeLedger },
+      delivery: { storageBackend: deliveryStore.storageBackend, tasks: slimDeliveryTasks, events: deliveryEvents },
+      compute: { storageBackend: computeStore.storageBackend, jobs: slimComputeJobs, events: computeEvents, ledger: computeLedger },
       collab: { storageBackend: collabService.storageBackend, sessions: collabSessions },
       autonomy: { storageBackend: autonomyStore.storageBackend, triggers: autonomyTriggers, events: autonomyEvents },
       approvals: { decisions: collectApprovalDecisions(computeJobs, deliveryTasks, { limit: 200 }) },
