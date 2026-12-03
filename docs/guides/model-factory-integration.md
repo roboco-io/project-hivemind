@@ -157,6 +157,8 @@ AWS가 용량을 회수하면 Control Plane 작업은 2분 전에 SIGTERM을 받
 
 `compute.fallbackInstanceTypes`(1-4개)에는 대체 인스턴스 유형을 적는다. Control Plane은 먼저 `compute.instanceType`으로 모든 후보 리전과 서브넷을 시도한다. 모두 용량 부족이면 대체 유형을 적힌 순서대로 같은 방식으로 시도한다. 유형마다 배치 점수로 리전 순서를 다시 정한다. `maxHourlyPriceUsd`와 `maxTotalCostMicros`는 모든 유형에 똑같이 적용되므로, 가장 비싼 유형에 맞춰 적는다. 실제로 기동한 유형은 작업의 `instance.instanceType`에 남는다. 작업이 이 필드를 적지 않으면 Control Plane이 등록할 때 채운다. 채우는 값은 같은 크기의 다른 GPU 계열이다: `g4dn`은 `g6`, `g5` 순서, `g6`은 `g5`, `g5`는 `g6`. GPU 메모리가 더 작은 유형으로는 넘어가지 않는다(`g4dn`은 16GB, `g5`와 `g6`은 24GB). GPU가 아닌 유형에는 채우지 않는다. 대체 유형의 스팟 가격이 `maxHourlyPriceUsd`보다 높으면 AWS가 거절하고 Control Plane은 다음 후보로 넘어가므로, 요청자가 정한 시간당 비용 상한은 그대로 지켜진다. 대체 유형을 쓰지 않으려면 빈 배열을 적는다.
 
+배포 스크립트(`scripts/aws-deploy-hub.sh`)가 레지스트리에 넣는 기본 AMI는 PyTorch 2.6이 들어 있는 Deep Learning AMI(`oss-nvidia-driver-gpu-pytorch-2.6-amazon-linux-2023`)다. 2026-12-03까지는 PyTorch가 없는 기본(base) AMI였고, 그래서 주 리전이 아닌 곳에서 뜬 인스턴스는 작업이 적은 AMI와 Python 환경이 달랐다. 다른 버전은 `HIVEMIND_MF_AMI_SSM_PARAMETER`로 정한다.
+
 Hub 리전(서울)의 레지스트리 항목은 Hub 스택이 채운다. 서브넷은 Hub VPC의 공개 서브넷이고, 보안 그룹은 학습 전용 그룹(`ModelFactoryTrainingSecurityGroupId`, 인바운드 없음, 아웃바운드 HTTPS만)이다. 이 그룹은 Control Plane 포트로 나갈 수 없다.
 
 1. 작업의 `compute.regionOverrides[<리전>]`에 적힌 값.
@@ -173,7 +175,7 @@ AMI ID는 리전마다 다르다. 위 순서로 정한 AMI를 대상 리전에�
   "us-east-1": {
     "subnetIds": ["subnet-067ecf91041a44411"],
     "securityGroupIds": ["sg-02c88111a9073a681"],
-    "amiSsmParameter": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id"
+    "amiSsmParameter": "/aws/service/deeplearning/ami/x86_64/oss-nvidia-driver-gpu-pytorch-2.6-amazon-linux-2023/latest/ami-id"
   }
 }
 ```
