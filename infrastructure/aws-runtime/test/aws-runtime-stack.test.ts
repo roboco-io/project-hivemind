@@ -214,6 +214,13 @@ test('passes the Model Factory region network registry to the Control Plane and 
   const withRegistry = JSON.stringify(synth({ modelFactoryRegionNetworksJson: registry }).toJSON());
   assert.ok(withRegistry.includes('HIVEMIND_MF_REGION_NETWORKS_JSON'));
   assert.ok(withRegistry.includes('subnet-067ecf91041a44411'));
+  // The hub region's entry gets the hub VPC's public subnets and the training security group.
+  assert.ok(/ap-northeast-2\\":\{\\"subnetIds\\":\[/.test(withRegistry), 'hub region has subnets in the registry');
+  assert.ok(withRegistry.includes('ModelFactoryTrainingSecurityGroup'));
+  synth().hasResourceProperties('AWS::EC2::SecurityGroup', {
+    GroupDescription: Match.stringLikeRegexp('Model Factory training instance SG'),
+    SecurityGroupEgress: [Match.objectLike({ CidrIp: '0.0.0.0/0', FromPort: 443, ToPort: 443, IpProtocol: 'tcp' })],
+  });
 
   const template = synth();
   assert.ok(!JSON.stringify(template.toJSON()).includes('HIVEMIND_MF_REGION_NETWORKS_JSON'));

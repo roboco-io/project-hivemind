@@ -644,6 +644,28 @@ export class AwsRuntimeStack extends Stack {
     });
     workerSg.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), 'Allow outbound HTTPS to AWS ECR/S3/KMS and model endpoints');
 
+    // Model Factory training instances launched in the hub region. Zero inbound; outbound HTTPS only.
+    // It is a separate group so a training instance cannot reach the Control Plane port, which the
+    // worker group may.
+    const trainingSg = new ec2.SecurityGroup(this, 'ModelFactoryTrainingSecurityGroup', {
+      vpc,
+      description: `HIVEMIND ${prefix} Model Factory training instance SG (zero inbound, HTTPS out)`,
+      allowAllOutbound: false,
+    });
+    trainingSg.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), 'Allow outbound HTTPS to S3, package indexes and model hubs');
+    // The hub region's own entry in the region network registry: the hub VPC's public subnets and the
+    // training group. Without subnets here the hub region could not be a launch target.
+    let regionNetworksJson: string | undefined;
+    if (cfg.modelFactoryRegionNetworksJson) {
+      const registry = JSON.parse(cfg.modelFactoryRegionNetworksJson) as Record<string, Record<string, unknown>>;
+      registry[cfg.region] = {
+        ...(registry[cfg.region] ?? {}),
+        subnetIds: vpc.publicSubnets.map((subnet) => subnet.subnetId),
+        securityGroupIds: [trainingSg.securityGroupId],
+      };
+      regionNetworksJson = Stack.of(this).toJsonString(registry);
+    }
+
     // Control Plane SG: ZERO public CIDR inbound rules!
     // Operator connects over AWS SSM encrypted tunnel (outbound HTTPS from SSM agent); VPC workers connect on 4310.
     const controlPlaneSg = new ec2.SecurityGroup(this, 'ControlPlaneSecurityGroup', {
@@ -722,9 +744,7 @@ export class AwsRuntimeStack extends Stack {
         ...(cfg.notifyTopicArn ? { HIVEMIND_NOTIFY_TOPIC_ARN: cfg.notifyTopicArn } : {}),
         ...(cfg.deliveryAutoMergeRepositories ? { HIVEMIND_DELIVERY_AUTO_MERGE_REPOS: cfg.deliveryAutoMergeRepositories } : {}),
         ...(cfg.modelFactoryAutoPublishRepoPrefixes ? { HIVEMIND_MF_AUTO_PUBLISH_REPO_PREFIXES: cfg.modelFactoryAutoPublishRepoPrefixes } : {}),
-        ...(cfg.modelFactoryRegionNetworksJson
-          ? { HIVEMIND_MF_REGION_NETWORKS_JSON: cfg.modelFactoryRegionNetworksJson }
-          : {}),
+        ...(regionNetworksJson ? { HIVEMIND_MF_REGION_NETWORKS_JSON: regionNetworksJson } : {}),
         HIVEMIND_ALLOW_VPC_INTERNAL_HTTP: 'true',
         // Stable name for workers (Cloud Map). The task's private IP changes on every replacement (deploy,
         // Spot interruption), which used to cut off every worker that was running at that moment.
@@ -906,6 +926,7 @@ export class AwsRuntimeStack extends Stack {
     // IAM role ARNs that scripts/aws-dsql-apply-roles.ts maps to the restricted database roles.
     new CfnOutput(this, 'ControlPlaneTaskRoleArn', { value: this.controlPlaneRole.roleArn });
     new CfnOutput(this, 'ModelFactoryTtlGuardRoleArn', { value: ttlGuardRole.roleArn });
+    new CfnOutput(this, 'ModelFactoryTrainingSecurityGroupId', { value: trainingSg.securityGroupId });
     new CfnOutput(this, 'PublicSubnetIds', {
       value: vpc.publicSubnets.map((subnet) => subnet.subnetId).join(','),
     });
