@@ -218,8 +218,8 @@ export interface DeliveryTask {
   latestAttestation: VerificationAttestation | null;
   publication: DraftPrPublication | null;
   humanDecision: HumanDeliveryDecision | null;
-  /** Outcome of the auto-merge policy, when the policy asked for it. */
-  autoMerge?: { outcome: 'merged' | 'refused'; reason: string; mergeCommitSha?: string; touchedProtectedPaths?: string[]; at: string } | null;
+  /** Outcome of the auto-merge policy, when the policy asked for it (or completed with no diff). */
+  autoMerge?: { outcome: 'merged' | 'refused' | 'noop'; reason: string; mergeCommitSha?: string; touchedProtectedPaths?: string[]; at: string } | null;
   /** Chronological audit trail of approval policy evaluations and operator decisions for this task. */
   approvalDecisions?: ApprovalDecisionRecord[];
   createdAt: string;

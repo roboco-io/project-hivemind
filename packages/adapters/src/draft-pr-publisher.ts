@@ -33,10 +33,13 @@ export interface GitHubDraftPrPort {
    */
   mergePullRequest?(request: { repository: string; prNumber: number; expectedHeadSha: string; title: string }, signal: AbortSignal): Promise<{ mergeCommitSha: string }>;
   /**
-   * Closes a pull request that will not be merged and deletes its branch. Optional; used after a merge
-   * conflict so a cancelled task leaves no open PR behind.
+   * Closes a pull request that will not be merged, optionally posts an explanatory comment, and deletes its branch.
+   * Optional; used after a merge conflict so a cancelled task leaves no open PR behind.
    */
-  closePullRequest?(request: { repository: string; prNumber: number; branchName: string }, signal: AbortSignal): Promise<void>;
+  closePullRequest?(
+    request: { repository: string; prNumber: number; branchName: string; comment?: string },
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
 /**

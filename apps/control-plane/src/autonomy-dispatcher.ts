@@ -16,6 +16,11 @@ export interface AutonomyDispatcherOptions {
   projects?: ProjectStore;
   /** Clones the base branch, uploads a pinned bundle and pins the protected files as acceptance files. */
   prepare: (trigger: AutonomyTrigger, signal: AbortSignal) => Promise<PreparedSnapshot>;
+  /**
+   * Optional 0-cost pre-dispatch check against `trigger.stateFile` on `baseBranch` (#25).
+   * Returns a non-null skip reason string when the lane/loop is marked stopped.
+   */
+  checkStateFile?: (trigger: AutonomyTrigger, signal: AbortSignal) => Promise<string | null>;
   /** Starts the worker for an approved task (DeliveryOrchestrator.dispatchWorker). */
   dispatchWorker: (taskId: string, signal: AbortSignal) => Promise<unknown>;
   /** Puts the task's acceptance spec where the verifier reads it (DeliveryOrchestrator.uploadAcceptanceSpec). */
@@ -88,6 +93,19 @@ export class AutonomyDispatcher {
           result.skipped.push(trigger.id);
           continue;
         }
+        if (trigger.stateFile && this.options.checkStateFile) {
+          try {
+            const stopReason = await this.options.checkStateFile(trigger, signal);
+            if (stopReason) {
+              await this.options.triggers.recordSkip(trigger.id, stopReason);
+              this.log({ triggerId: trigger.id, skippedByStateFile: trigger.stateFile, reason: stopReason.slice(0, 300) });
+              result.skipped.push(trigger.id);
+              continue;
+            }
+          } catch (error) {
+            this.log({ triggerId: trigger.id, stateFileCheckError: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
+          }
+        }
         try {
           const taskId = await this.dispatchOne(trigger, signal);
           result.dispatched.push(taskId);
@@ -159,9 +177,15 @@ export class AutonomyDispatcher {
   /** Stops every trigger that sends tasks to the repository of a refused auto-merge. */
   async stopForRefusedMerge(task: DeliveryTask, reason: string): Promise<string[]> {
     const stopped: string[] = [];
+    const category = /protected path/i.test(reason) ? 'protected_path' : 'merge_error';
     for (const trigger of await this.options.triggers.list()) {
       if (trigger.enabled && trigger.repository === task.delivery.repository && trigger.branchPrefix === task.delivery.branchPrefix) {
-        await this.options.triggers.setEnabled(trigger.id, false, `Auto-merge of ${task.id} was refused: ${reason}`.slice(0, 1000));
+        await this.options.triggers.setEnabled(
+          trigger.id,
+          false,
+          `Auto-merge of ${task.id} was refused: ${reason}`.slice(0, 1000),
+          category,
+        );
         stopped.push(trigger.id);
       }
     }

@@ -176,7 +176,7 @@ test('dispatch-verifier starts the verifier with the approved command and pinned
   const OP = 'op-verifier-token-999999999999';
   const WK = 'wk-verifier-token-111111111111';
   const fixture = makeS3(0.91);
-  const launches: { jobId: string; specBase64: string }[] = [];
+  const launches: { jobId: string; specBase64?: string; specS3Key?: string; specSha256?: string }[] = [];
   const ec2: Ec2SpotTrainerPort = {
     async launchSpotInstance(input) {
       return { region: input.region, availabilityZone: 'us-east-2a', instanceId: 'i-0123456789abcdef0', instanceType: input.instanceType, amiId: input.amiId, state: 'pending' };
@@ -229,7 +229,7 @@ test('dispatch-verifier starts the verifier with the approved command and pinned
     assert.match(dispatched.json().releaseVerifier.ecsTaskArn, /verifier-1$/);
     assert.equal(dispatched.json().status, 'evaluating', 'dispatching does not change the job state');
 
-    const spec = decodeComputeReleaseVerificationSpec(launches[0]!.specBase64);
+    const spec = decodeComputeReleaseVerificationSpec(launches[0]!.specBase64!);
     assert.deepEqual(spec.releaseCheckCommand, ['node', 'check.cjs']);
     assert.equal(spec.expectedManifestDigest, fixture.receipt.manifestDigest);
     assert.equal(spec.artifactPrefix, PREFIX);

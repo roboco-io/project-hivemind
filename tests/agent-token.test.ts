@@ -135,6 +135,7 @@ test('the MCP agent profile exposes no release, delivery write, collaboration or
   const names = (await client.listTools()).tools.map((tool) => tool.name).sort();
   assert.deepEqual(names, [
     'hivemind_agent_credentials',
+    'hivemind_autonomy_recover_trigger',
     'hivemind_autonomy_triggers',
     'hivemind_compute_approve',
     'hivemind_compute_cancel',

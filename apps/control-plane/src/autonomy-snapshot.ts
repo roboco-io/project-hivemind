@@ -57,3 +57,54 @@ export function createGitSnapshotPreparer(options: {
     }
   };
 }
+
+/**
+ * Lightweight 0-cost pre-dispatch state check (#25): fetches `trigger.stateFile` from GitHub Contents API
+ * before cloning the repository or launching an ECS worker. Returns a skip reason string when the JSON
+ * document reports `status === "stopped"`, or `null` to proceed normally.
+ */
+export function createGitHubStateFileChecker(options: {
+  resolveToken: (repository: string, signal: AbortSignal) => Promise<string>;
+  apiOrigin?: string;
+  fetchImpl?: typeof fetch;
+}): (trigger: AutonomyTrigger, signal: AbortSignal) => Promise<string | null> {
+  const apiOrigin = (options.apiOrigin ?? 'https://api.github.com').replace(/\/+$/, '');
+  const fetchImpl = options.fetchImpl ?? fetch;
+  return async (trigger, signal) => {
+    const stateFile = trigger.stateFile?.trim();
+    if (!stateFile) return null;
+    try {
+      const token = await options.resolveToken(trigger.repository, signal);
+      const encodedPath = stateFile.split('/').map(encodeURIComponent).join('/');
+      const url = `${apiOrigin}/repos/${trigger.repository}/contents/${encodedPath}?ref=${encodeURIComponent(trigger.baseBranch)}`;
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/vnd.github.raw+json',
+          'user-agent': 'hivemind-control-plane',
+          'x-github-api-version': '2022-11-28',
+        },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      });
+      if (!res.ok) return null;
+      const rawText = await res.text();
+      if (rawText.length > 256_000) return null;
+      const parsed = JSON.parse(rawText) as { status?: unknown; stop_reason?: unknown; reason?: unknown } | null;
+      if (parsed && typeof parsed === 'object' && typeof parsed.status === 'string' && parsed.status.trim().toLowerCase() === 'stopped') {
+        const extra =
+          typeof parsed.stop_reason === 'string' && parsed.stop_reason.trim()
+            ? `: ${parsed.stop_reason.trim().slice(0, 200)}`
+            : typeof parsed.reason === 'string' && parsed.reason.trim()
+              ? `: ${parsed.reason.trim().slice(0, 200)}`
+              : '';
+        return `State file ${stateFile} has status=stopped (0-cost skip)${extra}`;
+      }
+      return null;
+    } catch {
+      // Fail-open on transient network/parse errors so active lanes are not silently blocked.
+      return null;
+    }
+  };
+}

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   ComputeArtifactReceipt,
   ComputeInputSpec,
@@ -135,7 +136,10 @@ export interface ComputeOrchestratorOptions {
   hfPublisher?: TrustedHfReleasePublisherPort;
   spotFeed?: SpotPlacementFeedPort;
   verifierLauncher?: {
-    launchModelReleaseVerifier(input: { jobId: string; specBase64: string }, signal?: AbortSignal): Promise<{ taskArn: string }>;
+    launchModelReleaseVerifier(
+      input: { jobId: string; specBase64?: string; specS3Key?: string; specSha256?: string },
+      signal?: AbortSignal,
+    ): Promise<{ taskArn: string }>;
   };
   regionNetworks?: Record<string, RegionNetworkDefaults>;
   amiResolver?: PublicAmiResolverPort;
@@ -825,8 +829,20 @@ export class ComputeOrchestrator {
         ? { verifierInputs: { s3Prefix: job.compute.verifierInputs.s3Prefix, files: job.compute.verifierInputs.files } }
         : {}),
     };
-    const specBase64 = Buffer.from(JSON.stringify(spec), 'utf8').toString('base64');
-    const launched = await this.options.verifierLauncher.launchModelReleaseVerifier({ jobId: job.id, specBase64 }, signal);
+    const specJson = JSON.stringify(spec);
+    const specBase64 = Buffer.from(specJson, 'utf8').toString('base64');
+    // ECS containerOverrides have an 8,192-byte total limit; offload specs >6,000 base64 chars to S3.
+    let launchInput: { jobId: string; specBase64?: string; specS3Key?: string; specSha256?: string };
+    if (specBase64.length > 6_000) {
+      const specBytes = Buffer.from(specJson, 'utf8');
+      const specSha256 = createHash('sha256').update(specBytes).digest('hex');
+      const specS3Key = `acceptance/compute-verify-${job.id}.json`;
+      await this.options.s3.putObject(specS3Key, specBytes, 'application/json', signal);
+      launchInput = { jobId: job.id, specS3Key, specSha256 };
+    } else {
+      launchInput = { jobId: job.id, specBase64 };
+    }
+    const launched = await this.options.verifierLauncher.launchModelReleaseVerifier(launchInput, signal);
     return this.options.store.recordVerifierDispatched(job.id, launched.taskArn);
   }
 

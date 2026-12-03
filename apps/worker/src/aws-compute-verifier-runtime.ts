@@ -166,11 +166,13 @@ export async function runComputeReleaseVerification(input: ComputeReleaseVerific
   }
 }
 
-export function decodeComputeReleaseVerificationSpec(base64: string): Pick<
+export type DecodedComputeReleaseVerificationSpec = Pick<
   ComputeReleaseVerificationInput,
   'jobId' | 'artifactPrefix' | 'expectedManifestDigest' | 'releaseCheckCommand' | 'inputs' | 'verifierInputs'
-> {
-  const parsed = JSON.parse(Buffer.from(base64, 'base64').toString('utf8')) as Record<string, unknown>;
+>;
+
+export function decodeComputeReleaseVerificationSpecJson(jsonText: string): DecodedComputeReleaseVerificationSpec {
+  const parsed = JSON.parse(jsonText) as Record<string, unknown>;
   const command = parsed.releaseCheckCommand;
   if (
     typeof parsed.jobId !== 'string' ||
@@ -202,4 +204,28 @@ export function decodeComputeReleaseVerificationSpec(base64: string): Pick<
     ...(inputs ? { inputs: { s3Prefix: inputs.s3Prefix, files: inputs.files } } : {}),
     ...(verifierInputs ? { verifierInputs: { s3Prefix: verifierInputs.s3Prefix, files: verifierInputs.files } } : {}),
   };
+}
+
+export function decodeComputeReleaseVerificationSpec(base64: string): DecodedComputeReleaseVerificationSpec {
+  return decodeComputeReleaseVerificationSpecJson(Buffer.from(base64, 'base64').toString('utf8'));
+}
+
+export async function loadComputeReleaseVerificationSpecFromS3(
+  s3: S3ObjectPort,
+  s3Key: string,
+  expectedSha256: string,
+): Promise<DecodedComputeReleaseVerificationSpec> {
+  if (!/^acceptance\/[A-Za-z0-9._/-]{1,240}$/.test(s3Key) || s3Key.includes('..')) {
+    throw new Error('Invalid compute release verification specS3Key');
+  }
+  if (!/^[a-f0-9]{64}$/i.test(expectedSha256)) {
+    throw new Error('Invalid compute release verification specSha256');
+  }
+  const expected = expectedSha256.toLowerCase();
+  const bytes = await s3.getObject(s3Key, expected);
+  const actual = createHash('sha256').update(bytes).digest('hex');
+  if (actual !== expected) {
+    throw new Error('Compute release verification spec SHA-256 mismatch');
+  }
+  return decodeComputeReleaseVerificationSpecJson(Buffer.from(bytes).toString('utf8'));
 }

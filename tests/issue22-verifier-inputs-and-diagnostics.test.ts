@@ -237,7 +237,7 @@ test('issue #22.2: verifierInputs is pinned in fingerprint, hidden from training
     },
     verifierLauncher: {
       async launchModelReleaseVerifier({ specBase64 }) {
-        dispatchedSpecB64 = specBase64;
+        dispatchedSpecB64 = specBase64 ?? '';
         return { taskArn: 'arn:aws:ecs:ap-northeast-2:123456789012:task/verifier-1' };
       },
     },

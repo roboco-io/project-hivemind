@@ -234,11 +234,37 @@ export class AwsEcsFargateSpotDriver implements RuntimeDriver {
   /**
    * Starts the verifier task in Model Factory release verification mode. The verifier task definition has
    * no model, GitHub or Hugging Face secret; it can read artifacts and write attestations only.
-   * `specBase64` is non-secret job metadata (prefix, digest, check command, pinned input hashes).
+   * Small specs ride inline via `specBase64`; larger specs (e.g. many pinned input files) are uploaded to
+   * `acceptance/compute-verify-<jobId>.json` in S3 and passed via `specS3Key` + `specSha256`.
    */
-  async launchModelReleaseVerifier(input: { jobId: string; specBase64: string }, signal?: AbortSignal): Promise<{ taskArn: string }> {
-    if (!/^[A-Za-z0-9+/=]{1,7000}$/.test(input.specBase64)) {
-      throw new Error('Model release verification spec is not base64 or exceeds the ECS override size budget');
+  async launchModelReleaseVerifier(
+    input: { jobId: string; specBase64?: string; specS3Key?: string; specSha256?: string },
+    signal?: AbortSignal,
+  ): Promise<{ taskArn: string }> {
+    const specEnv: { name: string; value: string }[] = [];
+    if (input.specS3Key !== undefined || input.specSha256 !== undefined) {
+      if (input.specBase64 !== undefined) {
+        throw new Error('Model release verification spec must use either inline specBase64 or S3 specS3Key, not both');
+      }
+      if (
+        typeof input.specS3Key !== 'string' ||
+        !/^acceptance\/[A-Za-z0-9._/-]{1,240}$/.test(input.specS3Key) ||
+        input.specS3Key.includes('..')
+      ) {
+        throw new Error('Invalid model release verification specS3Key (must be under acceptance/)');
+      }
+      if (typeof input.specSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(input.specSha256)) {
+        throw new Error('Invalid model release verification specSha256');
+      }
+      specEnv.push(
+        { name: 'HIVEMIND_MF_VERIFY_SPEC_S3_KEY', value: assertSafeValue(input.specS3Key, 'specS3Key') },
+        { name: 'HIVEMIND_MF_VERIFY_SPEC_SHA256', value: input.specSha256.toLowerCase() },
+      );
+    } else {
+      if (typeof input.specBase64 !== 'string' || !/^[A-Za-z0-9+/=]{1,7000}$/.test(input.specBase64)) {
+        throw new Error('Model release verification spec is not base64 or exceeds the ECS override size budget');
+      }
+      specEnv.push({ name: 'HIVEMIND_MF_VERIFY_SPEC_B64', value: input.specBase64 });
     }
     const containerName = this.config.verifierContainerName ?? 'verifier';
     const result = await this.ecsCall(
@@ -267,7 +293,7 @@ export class AwsEcsFargateSpotDriver implements RuntimeDriver {
               environment: [
                 { name: 'HIVEMIND_CONTROL_API_URL', value: assertSafeValue(this.config.controlApiUrl, 'controlApiUrl') },
                 { name: 'HIVEMIND_ARTIFACTS_BUCKET', value: assertSafeValue(this.config.artifactsBucket, 'artifactsBucket') },
-                { name: 'HIVEMIND_MF_VERIFY_SPEC_B64', value: input.specBase64 },
+                ...specEnv,
               ],
             },
           ],

@@ -42,7 +42,7 @@ import type { AgentCollabService } from '../../../packages/core/src/agent-collab
 import { createAwsSnsNotifier, type NotificationKind } from '../../../packages/adapters/src/aws-sns-notifier.js';
 import { NotificationGate } from './notifications-api.js';
 import { AutonomyDispatcher } from './autonomy-dispatcher.js';
-import { createGitSnapshotPreparer } from './autonomy-snapshot.js';
+import { createGitHubStateFileChecker, createGitSnapshotPreparer } from './autonomy-snapshot.js';
 import { DsqlAutonomyTriggerRepository } from '../../../packages/adapters/src/aws-dsql-autonomy.js';
 import type { AutonomyTriggerStore } from '../../../packages/core/src/autonomy-trigger.js';
 import { createAwsAgentCredentialIssuer } from '../../../packages/adapters/src/aws-agent-access.js';
@@ -82,13 +82,13 @@ function createAwsAutonomyDispatcherFactory() {
   const credentials = createEcsTaskCredentialsProvider();
   const s3 = createAwsS3ArtifactsPort({ region, allowedRegions: [region], bucket, credentials });
   const secretsManager = createAwsSecretsManagerPort({ region, allowedRegions: [region], credentials });
-  const prepare = createGitSnapshotPreparer({
-    s3,
-    resolveToken: async (repository, signal) => (await resolveGithubCredentialForRepo(await secretsManager.getSecretString(githubSecretArn, signal), repository, { signal })).token,
-  });
+  const resolveToken = async (repository: string, signal: AbortSignal) =>
+    (await resolveGithubCredentialForRepo(await secretsManager.getSecretString(githubSecretArn, signal), repository, { signal })).token;
+  const prepare = createGitSnapshotPreparer({ s3, resolveToken });
+  const checkStateFile = createGitHubStateFileChecker({ resolveToken });
   return (triggers: AutonomyTriggerStore, delivery: DeliveryStore, orchestrator?: DeliveryOrchestrator, projects?: ProjectStore) =>
     orchestrator
-      ? new AutonomyDispatcher({ triggers, delivery, projects, prepare, dispatchWorker: (taskId, signal) => orchestrator.dispatchWorker(taskId, signal), reconcile: (signal) => orchestrator.reconcileRunningTasks(signal),
+      ? new AutonomyDispatcher({ triggers, delivery, projects, prepare, checkStateFile, dispatchWorker: (taskId, signal) => orchestrator.dispatchWorker(taskId, signal), reconcile: (signal) => orchestrator.reconcileRunningTasks(signal),
         republish: (taskId, signal) => orchestrator.publishVerified(taskId, signal), uploadAcceptance: (task, signal) => orchestrator.uploadAcceptanceSpec(task, signal), primaryRegion: region })
       : undefined;
 }

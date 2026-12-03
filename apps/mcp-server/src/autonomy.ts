@@ -5,7 +5,10 @@ import { z } from 'zod';
 const TOOL_ERROR = 'HIVEMIND 자율 트리거 요청을 처리하지 못했습니다. 연결·권한과 입력을 확인하세요.';
 const triggerId = z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/);
 
-/** MCP tools for the periodic autonomy triggers (issue #20). The agent profile gets the read tool only. */
+/**
+ * MCP tools for the periodic autonomy triggers (issue #20, #25).
+ * The agent profile gets read + limited merge-error recovery (`hivemind_autonomy_recover_trigger`) within its own project.
+ */
 export function registerAutonomyTools(server: McpServer, options: { apiUrl: string; operatorToken: string; fetchImpl?: typeof fetch; readOnly?: boolean }): void {
   const fetchImpl = options.fetchImpl ?? fetch;
   async function call(method: 'GET' | 'POST' | 'PUT', path: string, signal: AbortSignal, body?: unknown): Promise<CallToolResult> {
@@ -38,6 +41,16 @@ export function registerAutonomyTools(server: McpServer, options: { apiUrl: stri
     },
     async (_args, extra) => call('GET', '/api/autonomy/triggers', extra.signal),
   );
+  server.registerTool(
+    'hivemind_autonomy_recover_trigger',
+    {
+      title: 'HIVEMIND 자율 트리거 병합 오류 복구',
+      description: '비보호 경로 병합 오류(merge_error)로 자동 정지된 같은 프로젝트의 주기 트리거만 복구(재개)합니다. 운영자가 껐거나 보호 경로 위반으로 꺼진 트리거는 거절(403)됩니다.',
+      inputSchema: z.strictObject({ triggerId, reason: z.string().trim().min(1).max(1000) }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ triggerId: id, reason }, extra) => call('POST', `/api/autonomy/triggers/${id}/recover`, extra.signal, { reason }),
+  );
   if (options.readOnly) return;
 
   server.registerTool(
@@ -47,9 +60,11 @@ export function registerAutonomyTools(server: McpServer, options: { apiUrl: stri
       description: '주기 트리거를 만들거나 설정을 바꿉니다. 새 트리거는 꺼진 상태로 만들어집니다. 트리거가 보내는 작업은 자동 병합(보호 경로 제외)과 에이전트 토큰 접근을 갖습니다.',
       inputSchema: z.strictObject({
         triggerId,
+        projectId: z.string().regex(/^[a-z0-9][a-z0-9-]{1,48}$/).optional(),
         repository: z.string().min(3).max(200),
         baseBranch: z.string().min(1).max(100),
         branchPrefix: z.string().min(2).max(100),
+        stateFile: z.string().trim().min(1).max(256).optional(),
         title: z.string().trim().min(1).max(160),
         instructions: z.string().trim().min(1).max(12_000),
         provider: z.enum(['codex', 'claude']),

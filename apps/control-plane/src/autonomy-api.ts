@@ -67,7 +67,37 @@ export function registerAutonomyRoutes(
     store.setEnabled(request.params.id, true, String(request.body?.reason ?? '')),
   );
   app.post<{ Params: { id: string }; Body: { reason?: string } }>('/api/autonomy/triggers/:id/disable', { onRequest: operatorOnly, bodyLimit: 8192 }, async (request) =>
-    store.setEnabled(request.params.id, false, String(request.body?.reason ?? '')),
+    store.setEnabled(request.params.id, false, String(request.body?.reason ?? ''), 'operator'),
+  );
+  /**
+   * Limited self-recovery (#25): allows a same-project agent (e.g., meta-supervisor) or operator to re-enable
+   * a trigger ONLY if it was auto-disabled by a non-protected merge error (`disabledCategory === 'merge_error'`).
+   * Operator-disabled, `protected_path`-disabled, and new triggers are always refused (403) in core.
+   */
+  app.post<{ Params: { id: string }; Body: { reason?: string } }>(
+    '/api/autonomy/triggers/:id/recover',
+    { onRequest: operatorOrAgent, bodyLimit: 8192 },
+    async (request, reply) => {
+      const principal = getPrincipal(request);
+      let actor = 'operator';
+      if (principal?.role === 'project_agent') {
+        const hasWriteScope =
+          principal.scopes.has('compute:write') ||
+          principal.scopes.has('delivery:write') ||
+          principal.scopes.has('collab:write');
+        if (!hasWriteScope) {
+          return reply.code(403).send({ error: 'Project token lacks a write scope required to recover triggers' });
+        }
+        const existing = await store.get(request.params.id);
+        if ((existing.projectId ?? DEFAULT_PROJECT_ID) !== principal.projectId) {
+          return reply.code(404).send({ error: 'Trigger not found' });
+        }
+        actor = `project_agent:${principal.projectId}:${principal.tokenId}`;
+      } else if (principal?.role === 'legacy_agent' || (!auth && !isOperator(request))) {
+        actor = 'legacy_agent';
+      }
+      return store.recoverMergeError(request.params.id, actor, String(request.body?.reason ?? ''));
+    },
   );
   app.post('/api/autonomy/tick', { onRequest: operatorOnly, bodyLimit: 1024 }, async () =>
     dispatcher ? dispatcher.tick(AbortSignal.timeout(240_000)) : { dispatched: [], skipped: [], note: 'no dispatcher on this Control Plane' },

@@ -281,6 +281,13 @@ export class DeliveryOrchestrator {
         throw new Error('Downloaded patch SHA-256 does not match attestation');
       }
 
+      if (!patchText.trim() || pathsInPatch(patchText).length === 0) {
+        const reason = 'Verified with no file changes (completed_noop); skipped Draft PR creation.';
+        const completed = await this.options.store.recordNoopCompletion(taskId, reason);
+        console.log(JSON.stringify({ event: 'hivemind.delivery.completed_noop', taskId, runId: verifiedAttestation.runId }));
+        return { task: completed };
+      }
+
       const bundlePath = join(scratch, 'pinned.bundle');
       await writeFile(bundlePath, bundleBytes);
 
@@ -369,7 +376,13 @@ export class DeliveryOrchestrator {
     let closeError: string | null = null;
     if (github.closePullRequest && task.publication) {
       try {
-        await github.closePullRequest({ repository: task.delivery.repository, prNumber: task.publication.prNumber, branchName: task.publication.branchName }, signal);
+        const comment =
+          `HIVEMIND auto-merge conflict: base branch \`${task.delivery.baseBranch}\` moved ahead while task \`${task.id}\` was running, so this PR could not be cleanly merged. ` +
+          `Closing this stale PR and deleting branch \`${task.publication.branchName}\`. The autonomy trigger stays enabled and will retry from the latest \`${task.delivery.baseBranch}\`.`;
+        await github.closePullRequest(
+          { repository: task.delivery.repository, prNumber: task.publication.prNumber, branchName: task.publication.branchName, comment },
+          signal,
+        );
       } catch (error) {
         closeError = (error instanceof Error ? error.message : String(error)).slice(0, 200);
       }

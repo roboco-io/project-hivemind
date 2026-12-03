@@ -3,6 +3,8 @@ import { DomainError, text } from './store.js';
 import { validateDeliveryPolicy, validateWorkerExecutionPolicy } from './delivery.js';
 import { DEFAULT_PROJECT_ID, validateProjectId } from './projects.js';
 
+export type AutonomyTriggerDisabledCategory = 'operator' | 'protected_path' | 'merge_error' | 'new';
+
 /**
  * Periodic trigger that sends "advance one stage" work for a hosted project repository to a cloud worker.
  * What a stage does is the project repository's own business; the trigger only decides when to send the next
@@ -15,6 +17,8 @@ export interface AutonomyTrigger {
   baseBranch: string;
   /** Agent branches; also how the trigger recognises its own tasks. */
   branchPrefix: string;
+  /** Optional repository-relative JSON state file; if its status is "stopped" on baseBranch, ticks skip at 0 cost. */
+  stateFile?: string;
   title: string;
   instructions: string;
   provider: 'codex' | 'claude';
@@ -28,6 +32,8 @@ export interface AutonomyTrigger {
   enabled: boolean;
   /** Why it is disabled, when it is. */
   disabledReason: string | null;
+  /** Structured reason category for disabling. Only 'merge_error' may be recovered by a project agent. */
+  disabledCategory?: AutonomyTriggerDisabledCategory | null;
   lastDispatchAt: string | null;
   lastTaskId: string | null;
   lastBaseCommit: string | null;
@@ -55,10 +61,20 @@ export class SqliteAutonomyTriggerRepository extends SqliteDocumentRepository<Au
 
 export type AutonomyTriggerConfig = Pick<
   AutonomyTrigger,
-  'projectId' | 'repository' | 'baseBranch' | 'branchPrefix' | 'title' | 'instructions' | 'provider' | 'intervalMinutes' | 'maxIterations' | 'maxIterationDurationMs' | 'budgetMicros' | 'protectedPaths' | 'testCommand'
+  'projectId' | 'repository' | 'baseBranch' | 'branchPrefix' | 'stateFile' | 'title' | 'instructions' | 'provider' | 'intervalMinutes' | 'maxIterations' | 'maxIterationDurationMs' | 'budgetMicros' | 'protectedPaths' | 'testCommand'
 >;
 
 const ID = /^[a-z0-9][a-z0-9-]{1,62}$/;
+const STATE_FILE_PATH = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+
+function validateStateFile(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const normalized = text(raw, 'stateFile', 256).replace(/\\/g, '/');
+  if (normalized.startsWith('/') || normalized.includes('..') || !STATE_FILE_PATH.test(normalized)) {
+    throw new DomainError('Invalid stateFile path', 400);
+  }
+  return normalized;
+}
 
 export function validateAutonomyTriggerConfig(input: unknown): AutonomyTriggerConfig {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new DomainError('Invalid trigger configuration', 400);
@@ -68,6 +84,7 @@ export function validateAutonomyTriggerConfig(input: unknown): AutonomyTriggerCo
       ? DEFAULT_PROJECT_ID
       : validateProjectId(raw.projectId);
   const policy = validateDeliveryPolicy({ mode: 'draft_pr', repository: raw.repository, baseBranch: raw.baseBranch, branchPrefix: raw.branchPrefix, autoMerge: true, protectedPaths: raw.protectedPaths });
+  const stateFile = validateStateFile(raw.stateFile);
   const exec = validateWorkerExecutionPolicy({ maxIterationDurationMs: raw.maxIterationDurationMs, hivemindAgentAccess: true });
   if (raw.provider !== 'codex' && raw.provider !== 'claude') throw new DomainError('provider must be codex or claude', 400);
   const intervalMinutes = Number(raw.intervalMinutes);
@@ -82,6 +99,7 @@ export function validateAutonomyTriggerConfig(input: unknown): AutonomyTriggerCo
     repository: policy.repository,
     baseBranch: policy.baseBranch,
     branchPrefix: policy.branchPrefix,
+    ...(stateFile !== undefined ? { stateFile } : {}),
     title: text(raw.title, 'title', 160),
     instructions: text(raw.instructions, 'instructions', 12_000),
     provider: raw.provider,
@@ -170,21 +188,87 @@ export class AutonomyTriggerStore {
       const existing = this.state().docs.get(id);
       const doc: AutonomyTrigger = existing
         ? { ...structuredClone(existing), ...config }
-        : { id, ...config, enabled: false, disabledReason: 'New trigger', lastDispatchAt: null, lastTaskId: null, lastBaseCommit: null, lastSkipReason: null, updatedAt: this.timestamp() };
+        : {
+            id,
+            ...config,
+            enabled: false,
+            disabledReason: 'New trigger',
+            disabledCategory: 'new',
+            lastDispatchAt: null,
+            lastTaskId: null,
+            lastBaseCommit: null,
+            lastSkipReason: null,
+            updatedAt: this.timestamp(),
+          };
+      if (config.stateFile === undefined) delete doc.stateFile;
       const saved = this.save(doc);
-      this.emit(id, 'autonomy_trigger.configured', { repository: config.repository, intervalMinutes: config.intervalMinutes, protectedPaths: config.protectedPaths });
+      this.emit(id, 'autonomy_trigger.configured', {
+        repository: config.repository,
+        intervalMinutes: config.intervalMinutes,
+        protectedPaths: config.protectedPaths,
+        ...(config.stateFile ? { stateFile: config.stateFile } : {}),
+      });
       return saved;
     });
   }
 
-  async setEnabled(id: string, enabled: boolean, reason: string): Promise<AutonomyTrigger> {
+  async setEnabled(
+    id: string,
+    enabled: boolean,
+    reason: string,
+    category?: AutonomyTriggerDisabledCategory,
+  ): Promise<AutonomyTrigger> {
     const why = text(reason, 'reason', 1000);
     return this.tx(() => {
       const trigger = this.load(id);
       trigger.enabled = enabled;
       trigger.disabledReason = enabled ? null : why;
+      trigger.disabledCategory = enabled ? null : (category ?? 'operator');
       const saved = this.save(trigger);
-      this.emit(id, enabled ? 'autonomy_trigger.enabled' : 'autonomy_trigger.disabled', { reason: why });
+      this.emit(id, enabled ? 'autonomy_trigger.enabled' : 'autonomy_trigger.disabled', {
+        reason: why,
+        ...(enabled ? {} : { category: trigger.disabledCategory }),
+      });
+      return saved;
+    });
+  }
+
+  /**
+   * Re-enables a trigger ONLY when it was auto-disabled due to a non-protected merge error (`merge_error`).
+   * Operator-disabled, `protected_path`-disabled, and newly created triggers are strictly refused (403).
+   */
+  async recoverMergeError(id: string, actor: string, reason: string): Promise<AutonomyTrigger> {
+    const cleanActor = text(actor, 'actor', 120);
+    const cleanReason = text(reason, 'reason', 1000);
+    return this.tx(() => {
+      const trigger = this.load(id);
+      if (trigger.enabled) {
+        throw new DomainError('Trigger is already enabled', 409);
+      }
+      const legacyMergeError =
+        !trigger.disabledCategory &&
+        typeof trigger.disabledReason === 'string' &&
+        /^Auto-merge of .* was refused: GitHub merge failed/i.test(trigger.disabledReason) &&
+        !/protected path/i.test(trigger.disabledReason);
+      const recoverable = trigger.disabledCategory === 'merge_error' || legacyMergeError;
+      if (!recoverable) {
+        const category = trigger.disabledCategory ?? 'operator';
+        throw new DomainError(
+          `Trigger cannot be recovered (disabledCategory=${category}): only non-protected merge_error auto-disables are recoverable`,
+          403,
+        );
+      }
+      const previousReason = trigger.disabledReason;
+      trigger.enabled = true;
+      trigger.disabledReason = null;
+      trigger.disabledCategory = null;
+      trigger.lastSkipReason = null;
+      const saved = this.save(trigger);
+      this.emit(id, 'autonomy_trigger.recovered', {
+        actor: cleanActor,
+        reason: cleanReason,
+        previousReason,
+      });
       return saved;
     });
   }

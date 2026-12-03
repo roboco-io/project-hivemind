@@ -11,8 +11,15 @@ FROM node:24-slim
 WORKDIR /app
 # Independent Verification image: runs pinned acceptance tests against SHA-256 verified S3 bundles & patches.
 # Strictly contains ZERO model CLIs, ZERO model subscription auth, and ZERO GitHub credentials.
-# Pinned acceptance tests of RTL projects simulate hardware, so the verifier has the same simulators as the worker.
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates verilator iverilog g++ make && rm -rf /var/lib/apt/lists/*
+# Pinned acceptance tests of RTL and Model Factory projects simulate hardware and run Python release checks,
+# so the verifier ships RTL simulators plus Python 3.12 with venv/ensurepip (still zero model CLIs or secrets).
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates verilator iverilog g++ make python3 python3-venv && rm -rf /var/lib/apt/lists/*
+COPY --from=ghcr.io/astral-sh/uv:0.9.30 /uv /uvx /usr/local/bin/
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
+RUN uv python install 3.12 \
+ && PY="$(uv python find 3.12)" \
+ && ln -sf "$PY" /usr/local/bin/python3.12 && ln -sf "$PY" /usr/local/bin/python3 && ln -sf "$PY" /usr/local/bin/python \
+ && chmod -R a+rX /opt/uv-python
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY --from=build /app/dist ./dist

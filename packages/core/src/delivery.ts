@@ -425,6 +425,35 @@ export class DeliveryStore {
     });
   }
 
+  /**
+   * Completes a verified task whose patch has zero file changes without opening an empty Draft PR.
+   * Keeps the task terminal (`approved` with `autoMerge.outcome = 'noop'`) and emits `delivery.completed_noop`.
+   */
+  async recordNoopCompletion(id: string, reason: string): Promise<DeliveryTask> {
+    return this.tx(() => {
+      const task = this.load(id);
+      if (task.status !== 'verified' || task.publication || !task.latestAttestation) {
+        throw new DomainError(`Cannot record no-op completion in state ${task.status}`, 409);
+      }
+      if (!task.latestAttestation.checksPassed || !task.latestAttestation.acceptancePathsUnmodified) {
+        throw new DomainError('Cannot complete no-op task without passing unmodified acceptance verification', 409);
+      }
+      const cleanReason = text(reason, 'reason', 1000);
+      const at = this.timestamp();
+      task.autoMerge = { outcome: 'noop', reason: cleanReason, at };
+      task.humanDecision = { decision: 'approve', openedDiff: false, durationMinutes: 0, reason: cleanReason, decidedAt: at };
+      task.status = 'approved';
+      task.waitReason = null;
+      const saved = this.save(task);
+      this.emit(saved.id, 'delivery.completed_noop', {
+        reason: cleanReason,
+        runId: task.latestAttestation.runId,
+        verifiedTreeHash: task.latestAttestation.verifiedTreeHash,
+      });
+      return saved;
+    });
+  }
+
   get storageBackend(): DeliveryRepository['storageBackend'] {
     return this.repository.storageBackend;
   }

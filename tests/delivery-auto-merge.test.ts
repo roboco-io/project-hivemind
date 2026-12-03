@@ -277,7 +277,12 @@ test('a merge conflict cancels the task, closes its PR and leaves the trigger ru
   assert.match(result.cancelReason ?? '', /conflicts with the base branch/);
   assert.equal(result.autoMerge?.outcome, 'refused');
   assert.deepEqual(refusals, [], 'the trigger is not stopped');
-  assert.deepEqual(closed, [{ repository: REPO, prNumber: 7, branchName: task.publication!.branchName }]);
+  assert.equal(closed.length, 1);
+  const closedReq = closed[0] as { repository: string; prNumber: number; branchName: string; comment?: string };
+  assert.equal(closedReq.repository, REPO);
+  assert.equal(closedReq.prNumber, 7);
+  assert.equal(closedReq.branchName, task.publication!.branchName);
+  assert.match(closedReq.comment ?? '', /auto-merge conflict/i);
   assert.equal(notes.length, 1);
   assert.match(notes[0]!, /^auto_merge_conflict:/);
 

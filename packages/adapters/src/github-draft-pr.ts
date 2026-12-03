@@ -62,7 +62,7 @@ export function createGitHubDraftPrPort(
       const data = (await pr.json()) as { node_id?: string; draft?: boolean; state?: string; head?: { sha?: string }; mergeable_state?: string };
       if (data.state !== 'open') throw new Error('Pull request is not open');
       if ((data.head?.sha ?? '').toLowerCase() !== request.expectedHeadSha.toLowerCase()) throw new Error('Pull request head moved after verification');
-      if (data.mergeable_state === 'dirty') throw new MergeConflictError();
+      if (data.mergeable_state === 'dirty' || data.mergeable_state === 'behind') throw new MergeConflictError();
       // GitHub sometimes fails these calls for a moment (a GraphQL error with HTTP 200, a 5xx, or a 405 while
       // it is still computing mergeability). Each call is retried once; the reason GitHub gave is kept.
       const retryDelayMs = config.retryDelayMs ?? 3_000;
@@ -111,10 +111,10 @@ export function createGitHubDraftPrPort(
         mergedBody = (await merged.json().catch(() => null)) as { merged?: boolean; sha?: string; message?: string } | null;
         if (merged.ok) break;
         if (mergeStatus === 405 || mergeStatus === 409) {
-          // GitHub answers 405 for several reasons; only a conflict with the base branch is reported as one.
+          // GitHub answers 405/409 for several reasons; treat base-branch conflicts and behind-base states as MergeConflictError.
           // Right after the PR leaves draft, GitHub may still be computing mergeability; wait for it.
           const state = await mergeableState();
-          if (state === 'dirty') throw new MergeConflictError();
+          if (state === 'dirty' || state === 'behind') throw new MergeConflictError();
           if (state === 'unknown' && unknownWaits < 6) {
             unknownWaits += 1;
             await new Promise<void>((resolve) => setTimeout(resolve, mergeableWaitMs));
@@ -125,6 +125,9 @@ export function createGitHubDraftPrPort(
           retried = true;
           await pause();
           continue;
+        }
+        if ((mergeStatus === 405 || mergeStatus === 409) && typeof mergedBody?.message === 'string' && /merge conflict|base branch was modified/i.test(mergedBody.message)) {
+          throw new MergeConflictError(`The pull request conflicts with its base branch (${mergedBody.message.slice(0, 120)})`);
         }
         break;
       }
@@ -140,6 +143,15 @@ export function createGitHubDraftPrPort(
       if (!Number.isSafeInteger(request.prNumber) || request.prNumber < 1) throw new Error('Invalid pull request number');
       if (!/^[A-Za-z0-9._/-]+$/.test(request.branchName) || request.branchName.includes('..')) throw new Error('Invalid branch name');
       const timeout = () => AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+      if (request.comment?.trim()) {
+        await fetchImpl(`${apiOrigin}/repos/${request.repository}/issues/${request.prNumber}/comments`, {
+          method: 'POST',
+          headers,
+          redirect: 'error',
+          body: JSON.stringify({ body: request.comment.trim().slice(0, 4000) }),
+          signal: timeout(),
+        }).catch(() => null);
+      }
       const closed = await fetchImpl(`${apiOrigin}/repos/${request.repository}/pulls/${request.prNumber}`, {
         method: 'PATCH',
         headers,

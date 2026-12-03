@@ -2,7 +2,11 @@ import { controlFetch } from './control-fetch.js';
 import { createAwsS3ArtifactsPort } from '../../../packages/adapters/src/aws-s3-artifacts.js';
 import { createEcsTaskCredentialsProvider } from '../../../packages/adapters/src/aws-ecs-metadata-creds.js';
 import { runAwsVerifierOnce } from './aws-verifier-runtime.js';
-import { decodeComputeReleaseVerificationSpec, runComputeReleaseVerification } from './aws-compute-verifier-runtime.js';
+import {
+  decodeComputeReleaseVerificationSpec,
+  loadComputeReleaseVerificationSpecFromS3,
+  runComputeReleaseVerification,
+} from './aws-compute-verifier-runtime.js';
 
 function requiredEnv(name: string): string {
   const value = process.env[name]?.trim();
@@ -10,14 +14,19 @@ function requiredEnv(name: string): string {
   return value;
 }
 
-/** Independent Compute release verification: selected when the Control Plane passes a verification spec. */
-async function runComputeReleaseVerifierMode(specBase64: string): Promise<void> {
+/** Independent Compute release verification: selected when the Control Plane passes a verification spec (inline or S3). */
+async function runComputeReleaseVerifierMode(
+  source: { kind: 'inline'; specBase64: string } | { kind: 's3'; specS3Key: string; specSha256: string },
+): Promise<void> {
   const region = process.env.HIVEMIND_AWS_REGION ?? 'ap-northeast-2';
   const bucket = requiredEnv('HIVEMIND_ARTIFACTS_BUCKET');
   const controlApiUrl = requiredEnv('HIVEMIND_CONTROL_API_URL');
   const workerToken = requiredEnv('HIVEMIND_WORKER_TOKEN');
-  const spec = decodeComputeReleaseVerificationSpec(specBase64);
   const s3 = createAwsS3ArtifactsPort({ region, allowedRegions: [region], bucket, credentials: createEcsTaskCredentialsProvider() });
+  const spec =
+    source.kind === 's3'
+      ? await loadComputeReleaseVerificationSpecFromS3(s3, source.specS3Key, source.specSha256)
+      : decodeComputeReleaseVerificationSpec(source.specBase64);
   const attestation = await runComputeReleaseVerification({
     ...spec,
     s3,
@@ -44,9 +53,17 @@ async function runComputeReleaseVerifierMode(specBase64: string): Promise<void> 
 }
 
 async function main(): Promise<void> {
+  const computeSpecS3Key = (process.env.HIVEMIND_COMPUTE_VERIFY_SPEC_S3_KEY ?? process.env.HIVEMIND_MF_VERIFY_SPEC_S3_KEY)?.trim();
+  if (computeSpecS3Key) {
+    const computeSpecSha256 =
+      (process.env.HIVEMIND_COMPUTE_VERIFY_SPEC_SHA256 ?? process.env.HIVEMIND_MF_VERIFY_SPEC_SHA256)?.trim() ||
+      requiredEnv('HIVEMIND_MF_VERIFY_SPEC_SHA256');
+    await runComputeReleaseVerifierMode({ kind: 's3', specS3Key: computeSpecS3Key, specSha256: computeSpecSha256 });
+    return;
+  }
   const computeSpec = (process.env.HIVEMIND_COMPUTE_VERIFY_SPEC_B64 ?? process.env.HIVEMIND_MF_VERIFY_SPEC_B64)?.trim();
   if (computeSpec) {
-    await runComputeReleaseVerifierMode(computeSpec);
+    await runComputeReleaseVerifierMode({ kind: 'inline', specBase64: computeSpec });
     return;
   }
   const region = process.env.HIVEMIND_AWS_REGION ?? 'ap-northeast-2';
