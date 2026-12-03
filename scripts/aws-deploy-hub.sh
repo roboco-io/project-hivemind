@@ -18,9 +18,9 @@ PRIMARY_REGION="${HIVEMIND_AWS_REGION:-ap-northeast-2}"
 SPOKE_REGIONS="${HIVEMIND_SPOKE_REGIONS:-us-east-2,us-east-1,us-west-2,ap-northeast-1}"
 # "none" 은 Spoke 없이 Hub 만 배포한다(부트스트랩의 첫 Hub 배포, 또는 Spoke 를 쓰지 않는 구성).
 if [[ "$SPOKE_REGIONS" == "none" ]]; then SPOKE_REGIONS=""; fi
-# 기본값은 PyTorch가 들어 있는 Deep Learning AMI다(/opt/pytorch). 기본(base) AMI에는 PyTorch가 없어 학습 스크립트가
-# 시작 단계에서 실패할 수 있다. 다른 버전을 쓰려면 HIVEMIND_MF_AMI_SSM_PARAMETER 로 바꾼다.
-AMI_PARAM="${HIVEMIND_MF_AMI_SSM_PARAMETER:-/aws/service/deeplearning/ami/x86_64/oss-nvidia-driver-gpu-pytorch-2.6-amazon-linux-2023/latest/ami-id}"
+# 기본값은 GPU 드라이버만 있는 기본(base) AMI다. 학습 이미지는 작업을 등록하는 서비스가 compute.amiSsmParameter 나
+# regionOverrides 로 정한다. 이 값은 이미지를 적지 않은 작업에만 쓰인다. HIVEMIND_MF_AMI_SSM_PARAMETER 로 바꿀 수 있다.
+AMI_PARAM="${HIVEMIND_MF_AMI_SSM_PARAMETER:-/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id}"
 OUTPUTS_DIR="${HIVEMIND_SPOKE_OUTPUTS_DIR:-/tmp}"
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 
