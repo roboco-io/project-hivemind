@@ -3,6 +3,11 @@ import { MergeConflictError, type GitHubDraftPrPort, type GitHubDraftPrRequest, 
 export interface GitHubDraftPrClientConfig {
   /** Wait before the one retry of a failed ready-for-review or merge call. Default: 3 seconds. */
   retryDelayMs?: number;
+  /**
+   * While GitHub is still computing whether the PR can merge (`mergeable_state` is `unknown`), a merge
+   * answered with 405 is tried again after this wait, up to 6 times. Default: 5 seconds (about 30 seconds).
+   */
+  mergeableWaitMs?: number;
   token: string;
   apiOrigin?: string;
   fetchImpl?: typeof fetch;
@@ -87,8 +92,14 @@ export function createGitHubDraftPrPort(
       }
       let mergedBody: { merged?: boolean; sha?: string; message?: string } | null = null;
       let mergeStatus = 0;
-      for (let attempt = 1; attempt <= 2; attempt += 1) {
-        if (attempt === 2) await pause();
+      const mergeableWaitMs = config.mergeableWaitMs ?? 5_000;
+      const mergeableState = async (): Promise<string | undefined> => {
+        const again = await fetchImpl(prUrl, { headers, redirect: 'error', signal: timeout() }).catch(() => null);
+        return again?.ok ? ((await again.json().catch(() => null)) as { mergeable_state?: string } | null)?.mergeable_state : undefined;
+      };
+      let retried = false;
+      let unknownWaits = 0;
+      for (;;) {
         const merged = await fetchImpl(`${prUrl}/merge`, {
           method: 'PUT',
           headers,
@@ -98,13 +109,24 @@ export function createGitHubDraftPrPort(
         });
         mergeStatus = merged.status;
         mergedBody = (await merged.json().catch(() => null)) as { merged?: boolean; sha?: string; message?: string } | null;
-        if (merged.ok || !(merged.status >= 500 || merged.status === 405)) break;
-      }
-      if (mergeStatus === 405 || mergeStatus === 409) {
-        // GitHub answers 405 for several reasons; only a conflict with the base branch is reported as one.
-        const again = await fetchImpl(prUrl, { headers, redirect: 'error', signal: timeout() }).catch(() => null);
-        const state = again?.ok ? ((await again.json().catch(() => null)) as { mergeable_state?: string } | null)?.mergeable_state : undefined;
-        if (state === 'dirty') throw new MergeConflictError();
+        if (merged.ok) break;
+        if (mergeStatus === 405 || mergeStatus === 409) {
+          // GitHub answers 405 for several reasons; only a conflict with the base branch is reported as one.
+          // Right after the PR leaves draft, GitHub may still be computing mergeability; wait for it.
+          const state = await mergeableState();
+          if (state === 'dirty') throw new MergeConflictError();
+          if (state === 'unknown' && unknownWaits < 6) {
+            unknownWaits += 1;
+            await new Promise<void>((resolve) => setTimeout(resolve, mergeableWaitMs));
+            continue;
+          }
+        }
+        if (!retried && (mergeStatus >= 500 || mergeStatus === 405)) {
+          retried = true;
+          await pause();
+          continue;
+        }
+        break;
       }
       if (mergeStatus < 200 || mergeStatus >= 300 || mergedBody?.merged !== true || !/^[a-f0-9]{40}$/i.test(mergedBody.sha ?? '')) {
         const why = typeof mergedBody?.message === 'string' ? `: ${mergedBody.message.slice(0, 200)}` : '';

@@ -163,6 +163,7 @@ test('the GitHub client retries a ready-for-review or merge call GitHub failed f
     {
       token: 'ghs_test',
       retryDelayMs: 0,
+      mergeableWaitMs: 0,
       fetchImpl: (async (url: string) => {
         const path = new URL(String(url)).pathname;
         calls.push(path);
@@ -194,6 +195,7 @@ test('the GitHub client retries a ready-for-review or merge call GitHub failed f
     {
       token: 'ghs_test',
       retryDelayMs: 0,
+      mergeableWaitMs: 0,
       fetchImpl: (async (url: string) => {
         const path = new URL(String(url)).pathname;
         if (path.endsWith('/pulls/7')) return Response.json({ node_id: 'PR_1', draft: false, state: 'open', head: { sha: HEAD } });
@@ -295,6 +297,7 @@ test('the GitHub client reports a conflict only when GitHub says the PR is dirty
       {
         token: 'ghs_test',
         retryDelayMs: 0,
+        mergeableWaitMs: 0,
         fetchImpl: (async (url: string) => {
           const path = new URL(String(url)).pathname;
           if (path.endsWith('/pulls/7')) {
@@ -314,6 +317,7 @@ test('the GitHub client reports a conflict only when GitHub says the PR is dirty
     {
       token: 'ghs_test',
       retryDelayMs: 0,
+      mergeableWaitMs: 0,
       fetchImpl: (async (url: string) => {
         const path = new URL(String(url)).pathname;
         if (path.endsWith('/pulls/7')) return Response.json({ node_id: 'PR_1', draft: false, state: 'open', head: { sha: HEAD }, mergeable_state: 'blocked' });
@@ -344,4 +348,39 @@ test('the GitHub client reports a conflict only when GitHub says the PR is dirty
     { method: 'DELETE', path: `/repos/${REPO}/git/refs/heads/hivemind/autonomy/dlv-1-r1`, body: null },
   ]);
   await assert.rejects(closer.closePullRequest!({ repository: REPO, prNumber: 7, branchName: '../main' }, AbortSignal.timeout(5000)), /Invalid branch name/);
+});
+
+test('the GitHub client waits while GitHub is still computing mergeability, but not forever', async () => {
+  for (const unknownLookups of [2, 99]) {
+    let lookups = 0;
+    let merges = 0;
+    const github = createGitHubDraftPrPort(
+      {
+        token: 'ghs_test',
+        retryDelayMs: 0,
+        mergeableWaitMs: 0,
+        fetchImpl: (async (url: string) => {
+          const path = new URL(String(url)).pathname;
+          if (path.endsWith('/pulls/7')) {
+            lookups += 1;
+            // The first lookup is the one before the merge; later ones follow a 405.
+            const state = lookups === 1 || lookups - 1 <= unknownLookups ? 'unknown' : 'clean';
+            return Response.json({ node_id: 'PR_1', draft: false, state: 'open', head: { sha: HEAD }, mergeable_state: state });
+          }
+          merges += 1;
+          if (merges <= unknownLookups) return Response.json({ message: 'Pull Request is not mergeable' }, { status: 405 });
+          return Response.json({ merged: true, sha: '9'.repeat(40) });
+        }) as typeof fetch,
+      },
+      { async createIsolatedBranchCommit() { throw new Error('unused'); } },
+    );
+    const run = github.mergePullRequest!({ repository: REPO, prNumber: 7, expectedHeadSha: HEAD, title: 't' }, AbortSignal.timeout(5000));
+    if (unknownLookups === 2) {
+      assert.equal((await run).mergeCommitSha, '9'.repeat(40));
+      assert.equal(merges, 3);
+    } else {
+      await assert.rejects(run, /HTTP 405: Pull Request is not mergeable/);
+      assert.equal(merges, 8, 'six waits for mergeability, then the one ordinary retry');
+    }
+  }
 });
