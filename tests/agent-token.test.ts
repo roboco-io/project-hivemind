@@ -160,3 +160,43 @@ test('the MCP agent profile exposes no release, delivery write, collaboration or
   assert.equal(status.structuredContent.delivery, undefined);
   assert.equal((status.structuredContent.compute as { storageBackend: string }).storageBackend, 'sqlite');
 });
+
+test('an agent token bound to a project registers every job under that project and its limits apply', async (t) => {
+  const app = buildApp({ operatorToken: OP, workerToken: WK, agentToken: AG, legacyAgentProjectId: 'smf-bound', computeBudgetCapMicros: 100_000_000 });
+  t.after(() => app.close());
+  const call = (token: string, payload: unknown, url = '/api/compute/jobs') =>
+    app.inject({ method: 'POST', url, headers: { authorization: `Bearer ${token}` }, payload: payload as Record<string, unknown> });
+  const project = await call(OP, {
+    id: 'smf-bound',
+    name: 'Bound project',
+    template: 'model-factory',
+    delivery: { repositories: ['roboco-io/silicon-model-factory'] },
+    budget: { computeBudgetCapMicros: 100_000_000, maxSingleJobCostMicros: 50_000_000 },
+    compute: { allowedRegions: ['us-east-2'] },
+  }, '/api/projects');
+  assert.equal(project.statusCode, 201, project.body);
+
+  // The request names no project: the job still belongs to the bound project.
+  const created = await call(AG, draft());
+  assert.equal(created.statusCode, 201, created.body);
+  assert.equal(created.json().projectId, 'smf-bound');
+
+  // Approval goes through the project's policy, not an unconditional operator-style approval.
+  const job = created.json() as { id: string; approvalFingerprint: string };
+  const approved = await call(AG, { approvalFingerprint: job.approvalFingerprint, reason: 'within policy' }, `/api/compute/jobs/${job.id}/approve`);
+  assert.equal(approved.statusCode, 200, approved.body);
+  const decisions = (approved.json() as { approvalDecisions: { outcome: string; actorKind: string }[] }).approvalDecisions;
+  assert.deepEqual(decisions.map((d) => `${d.outcome}/${d.actorKind}`), ['auto_approved/agent']);
+
+  // Naming another project is refused, and so is a request outside the project's limits.
+  const other = await call(AG, { ...draft(), projectId: 'default' });
+  assert.equal(other.statusCode, 403, other.body);
+  const base = draft();
+  const outside = await call(AG, { ...base, compute: { ...base.compute, region: 'us-west-2', s3ArtifactPrefix: 'models/smf-tiny-v1/runs/agent-token-2' } });
+  assert.ok([400, 403].includes(outside.statusCode), outside.body);
+
+  // The operator token is not bound.
+  const byOperator = await call(OP, { ...base, compute: { ...base.compute, s3ArtifactPrefix: 'models/smf-tiny-v1/runs/agent-token-3' } });
+  assert.equal(byOperator.statusCode, 201, byOperator.body);
+  assert.equal(byOperator.json().projectId, 'default');
+});

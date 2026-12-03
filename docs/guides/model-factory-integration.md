@@ -38,7 +38,7 @@
 **아직 경계대로 동작하지 않는 부분 (2026-12-03 확인).**
 
 - 리전 레지스트리에 기본 AMI가 남아 있다. 이미지를 적지 않은 작업이 다른 리전에서 뜰 수 있게 하는 값이며, PyTorch가 없는 기본(base) 이미지다. 서비스는 이 값에 기대지 말고 `compute.amiSsmParameter`나 `regionOverrides`로 이미지를 적는다.
-- 2026-12-03 02:30Z 이후 SMF의 학습 작업이 프로젝트 `default`로 등록되고 있다. 그래서 프로젝트 `silicon-model-factory`에 건 허용 리전과 예산 한도가 이 작업들에 적용되지 않는다. 원인은 확인하지 않았다.
+- 2026-12-03 02:30Z부터 SMF의 학습 작업이 프로젝트 `default`로 등록되어, 프로젝트 `silicon-model-factory`의 허용 리전·저장 경로·수명·예산 한도와 승인 정책이 적용되지 않았다. 워커가 요청에 `projectId`를 적지 않았고, 공용 에이전트 토큰은 적히지 않은 프로젝트를 `default`로 받아 주었기 때문이다. 2026-12-04에 공용 에이전트 토큰을 프로젝트에 묶어 고쳤다(아래 "에이전트 전용 토큰" 절). 그 전에 등록된 작업은 `default`에 남아 있다.
 
 ## 1. 배포된 AWS 구성 및 비밀 격리
 
@@ -263,6 +263,8 @@ Control Plane은 작업을 등록할 때 순서를 계산해 작업의 `placemen
 ### 에이전트 전용 토큰 (`agent-token`, MCP 프로필 `agent`)
 
 모델 팩토리 에이전트는 운영자 토큰 대신 에이전트 전용 토큰으로 Control Plane을 호출한다. 토큰은 Secrets Manager의 `<prefix>/agent-token`에 자동 생성되고, Control Plane만 읽는다. `npm run bootstrap`의 로컬 설정 단계가 이 값을 `~/.hivemind/aws-agent-token.json`(권한 600)에 쓴다.
+
+**프로젝트 고정 (`HIVEMIND_AGENT_PROJECT_ID`).** 이 토큰은 Control Plane 전체에 하나뿐이고, 워커가 `hivemindAgentAccess`를 켠 작업의 모델에 넘기는 토큰도 이것이다. Control Plane 환경 변수 `HIVEMIND_AGENT_PROJECT_ID`에 프로젝트 ID를 넣으면 이 토큰으로 등록하는 학습 작업은 항상 그 프로젝트에 속한다. 요청 본문에 `projectId`를 적지 않아도 그 프로젝트로 등록되고, 다른 프로젝트를 적으면 403으로 거절한다. 그 프로젝트의 저장소 목록, 저장 경로 접두사, 허용 리전, 최대 수명, 단일 작업 비용 상한, 예산 상한이 등록 때 검사된다. 이 토큰의 기동 승인(`approve`)도 운영자 승인으로 기록되지 않고 프로젝트 승인 정책으로 판정되며, 정책을 벗어나면 403이다. 배포 스크립트의 기본값은 `silicon-model-factory`이고, 빈 값으로 배포하면 고정하지 않는다. 고정하지 않으면 이 토큰은 본문의 `projectId`를 그대로 따르고, 없으면 `default`로 등록하므로 프로젝트 한도가 적용되지 않는다. 서비스가 둘 이상이 되면 공용 토큰 대신 프로젝트별 토큰(`/api/projects/:id/tokens`, `hmproj_`)을 서비스마다 써야 한다. 운영자 토큰은 고정되지 않는다.
 
 | 에이전트 토큰으로 할 수 있는 일 | 운영자 토큰만 할 수 있는 일 |
 |---|---|

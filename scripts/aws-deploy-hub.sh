@@ -68,6 +68,9 @@ if [[ -n "$HIVEMIND_NOTIFY_TOPIC_ARN" ]]; then export HIVEMIND_NOTIFY_TOPIC_ARN;
 # Model Factory 자동 공개(이슈 #20)를 허용할 Hugging Face 저장소 접두사. 빈 값이면 자동 공개를 쓸 수 없다.
 # 전달 작업 자동 병합(이슈 #20)을 허용할 저장소. 빈 값이면 자동 병합을 쓸 수 없다.
 export HIVEMIND_DELIVERY_AUTO_MERGE_REPOS="${HIVEMIND_DELIVERY_AUTO_MERGE_REPOS-roboco-io/silicon-model-factory}"
+# 공용 에이전트 토큰(워커가 모델에 넘기는 토큰)을 묶을 프로젝트. 이 토큰으로 등록한 학습 작업은 항상 이 프로젝트에
+# 속하고 프로젝트의 허용 리전·저장 경로·수명·예산 한도가 적용된다. 빈 값이면 묶지 않는다(요청 본문의 projectId 를 따른다).
+export HIVEMIND_AGENT_PROJECT_ID="${HIVEMIND_AGENT_PROJECT_ID-silicon-model-factory}"
 export HIVEMIND_MF_AUTO_PUBLISH_REPO_PREFIXES="${HIVEMIND_MF_AUTO_PUBLISH_REPO_PREFIXES-roboco-io/}"
 if [[ "${HIVEMIND_DEPLOY_SPOKES_JSON:-0}" == "1" ]]; then
   HIVEMIND_AWS_SPOKES_JSON="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["spokes"], separators=(",", ":")))' "$ENV_JSON")"

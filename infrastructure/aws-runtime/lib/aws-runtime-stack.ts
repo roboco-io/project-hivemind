@@ -56,6 +56,8 @@ export interface AwsRuntimeConfig {
   modelFactoryAutoPublishRepoPrefixes?: string;
   /** Comma-separated repositories whose delivery tasks may auto-merge (issue #20). */
   deliveryAutoMergeRepositories?: string;
+  /** Project that the shared agent token is bound to (HIVEMIND_AGENT_PROJECT_ID). Jobs it registers always belong to it. */
+  agentProjectId?: string;
   /**
    * Optional explicit account-wide host compute budget ceiling in USD micros.
    * When omitted, the host's total compute budget equals the sum of registered projects' budgets.
@@ -743,6 +745,7 @@ export class AwsRuntimeStack extends Stack {
         ...(cfg.spokesJson ? { HIVEMIND_AWS_SPOKES_JSON: cfg.spokesJson } : {}),
         ...(cfg.notifyTopicArn ? { HIVEMIND_NOTIFY_TOPIC_ARN: cfg.notifyTopicArn } : {}),
         ...(cfg.deliveryAutoMergeRepositories ? { HIVEMIND_DELIVERY_AUTO_MERGE_REPOS: cfg.deliveryAutoMergeRepositories } : {}),
+        ...(cfg.agentProjectId ? { HIVEMIND_AGENT_PROJECT_ID: cfg.agentProjectId } : {}),
         ...(cfg.modelFactoryAutoPublishRepoPrefixes ? { HIVEMIND_MF_AUTO_PUBLISH_REPO_PREFIXES: cfg.modelFactoryAutoPublishRepoPrefixes } : {}),
         ...(regionNetworksJson ? { HIVEMIND_MF_REGION_NETWORKS_JSON: regionNetworksJson } : {}),
         HIVEMIND_ALLOW_VPC_INTERNAL_HTTP: 'true',

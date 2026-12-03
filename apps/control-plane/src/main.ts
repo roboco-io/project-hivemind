@@ -387,6 +387,9 @@ try {
   const workerToken = process.env.HIVEMIND_WORKER_TOKEN ?? 'local-worker-only';
   // Optional. Absent: no agent token is accepted and the Model Factory agent uses the operator token as before.
   const agentToken = process.env.HIVEMIND_AGENT_TOKEN?.trim() || undefined;
+  // Optional. Binds the shared agent token to one project: jobs it registers always belong to that project.
+  const agentProjectId = process.env.HIVEMIND_AGENT_PROJECT_ID?.trim() || undefined;
+  if (agentProjectId !== undefined && !/^[a-z0-9][a-z0-9-]{1,48}$/.test(agentProjectId)) throw new Error('Invalid HIVEMIND_AGENT_PROJECT_ID');
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid HIVEMIND_PORT');
   if (!['127.0.0.1','localhost','::1'].includes(host) &&
       (operatorToken.length < 24 || workerToken.length < 24 || operatorToken === 'local-development-only' || workerToken === 'local-worker-only')) {
@@ -595,7 +598,7 @@ try {
   };
 
   const agentCredentials = createAgentCredentialsOptions();
-  app = buildApp({dbPath,operatorToken,workerToken,nativeReporterToken:process.env.HIVEMIND_NATIVE_REPORTER_TOKEN,repository,cloudflare,workflows,autonomousCloudProxy,deliveryOrchestratorFactory,computeOrchestratorFactory,computeBudgetCapMicros,computeWakePollMs,...(deliveryAutoMergeRepositories.length ? { deliveryAutoMergeRepositories } : {}),...(computeAutoPublishRepoPrefixes.length ? { computeAutoPublishRepoPrefixes } : {}),...(computeRepository ? { computeRepository } : {}),...(projectRepository ? { projectRepository } : {}),...(deliveryRepository ? { deliveryRepository } : {}),collabRepo,collabOrchestratorFactory,...(agentCredentials ? { agentCredentials } : {}),...(agentToken ? { agentToken } : {}),...(notifications ? { notifications } : {}),autonomy:{...(autonomyRepository ? { repository: autonomyRepository } : {}),...(autonomyDispatcherFactory ? { dispatcherFactory: autonomyDispatcherFactory, tickMs: autonomyTickMs } : {}),hooks:autonomyHooks}});
+  app = buildApp({dbPath,operatorToken,workerToken,nativeReporterToken:process.env.HIVEMIND_NATIVE_REPORTER_TOKEN,repository,cloudflare,workflows,autonomousCloudProxy,deliveryOrchestratorFactory,computeOrchestratorFactory,computeBudgetCapMicros,computeWakePollMs,...(deliveryAutoMergeRepositories.length ? { deliveryAutoMergeRepositories } : {}),...(computeAutoPublishRepoPrefixes.length ? { computeAutoPublishRepoPrefixes } : {}),...(computeRepository ? { computeRepository } : {}),...(projectRepository ? { projectRepository } : {}),...(deliveryRepository ? { deliveryRepository } : {}),collabRepo,collabOrchestratorFactory,...(agentCredentials ? { agentCredentials } : {}),...(agentToken ? { agentToken } : {}),...(agentToken && agentProjectId ? { legacyAgentProjectId: agentProjectId } : {}),...(notifications ? { notifications } : {}),autonomy:{...(autonomyRepository ? { repository: autonomyRepository } : {}),...(autonomyDispatcherFactory ? { dispatcherFactory: autonomyDispatcherFactory, tickMs: autonomyTickMs } : {}),hooks:autonomyHooks}});
   const address = await app.listen({host,port});
   console.log(`HIVEMIND control service: ${address}`);
   for (const signal of ['SIGINT','SIGTERM'] as const) process.once(signal,() => { void app!.close(); });

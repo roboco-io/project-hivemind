@@ -163,6 +163,13 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
           throw new DomainError(`Project token for '${principal.projectId}' cannot register jobs under '${targetProjectId}'`, 403);
         }
         targetProjectId = principal.projectId;
+      } else if (principal?.role === 'legacy_agent' && principal.projectId) {
+        // The shared agent token is bound to one project (HIVEMIND_AGENT_PROJECT_ID). The caller cannot
+        // leave the project out or name another one, so the project's limits always apply.
+        if (targetProjectId && targetProjectId !== principal.projectId) {
+          throw new DomainError(`The agent token is bound to '${principal.projectId}' and cannot register jobs under '${targetProjectId}'`, 403);
+        }
+        targetProjectId = principal.projectId;
       }
 
       let policyContext: Parameters<ComputeStore['create']>[1] = {};
@@ -296,8 +303,10 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
         };
       }
 
-      // Project agents cannot bypass a project's approval policy by calling /approve directly.
-      if (principal?.role === 'project_agent') {
+      // Project agents cannot bypass a project's approval policy by calling /approve directly. The same holds
+      // for the shared agent token once it is bound to a project and the job belongs to a project.
+      const boundLegacyAgent = principal?.role === 'legacy_agent' && Boolean(principal.projectId) && project !== null;
+      if (principal?.role === 'project_agent' || boundLegacyAgent) {
         const ledger = await store.ledger(
           project
             ? { projectId: project.id, projectBudgetCaps: { [project.id]: project.budget.computeBudgetCapMicros } }
@@ -308,7 +317,7 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
           job,
           approvalFingerprint: String(request.body?.approvalFingerprint ?? ''),
           actorKind: 'agent',
-          actorId: `agent:${principal.tokenId}`,
+          actorId: principal?.role === 'project_agent' ? `agent:${principal.tokenId}` : 'agent:legacy',
           agentAssessment: { recommendedOutcome: 'auto_approved', rationale: request.body?.reason },
           remainingProjectBudgetMicros: ledger.remainingBudgetMicros,
           nowIso: new Date().toISOString(),
@@ -354,7 +363,7 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
       if (!orchestrator) {
         throw new DomainError('Compute EC2 wake orchestrator is unavailable in local mock mode', 503);
       }
-      return orchestrator.wakeJob(job.id, AbortSignal.timeout(30_000));
+      return orchestrator.wakeJob(job.id, AbortSignal.timeout(120_000));
     },
   );
 
