@@ -8,7 +8,10 @@ import type { Ec2SpotTrainerPort } from '../packages/adapters/src/aws-ec2-spot-t
 import type { S3ObjectPort } from '../packages/adapters/src/aws-s3-artifacts.js';
 import { createAwsPublicAmiResolver } from '../packages/adapters/src/aws-ssm-public-ami.js';
 import type { CreateComputeJob } from '../packages/contracts/src/compute.js';
+import Fastify from 'fastify';
+import { registerComputeRoutes } from '../apps/control-plane/src/compute-api.js';
 import { ComputeStore } from '../packages/core/src/compute.js';
+import { ProjectStore } from '../packages/core/src/projects.js';
 
 const FIVE_REGIONS = ['ap-northeast-2', 'us-east-2', 'us-east-1', 'us-west-2', 'ap-northeast-1'];
 const DLAMI_PARAM = '/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id';
@@ -284,5 +287,77 @@ test('recording a failure never fails on its own length', async () => {
     assert.equal(failed.diagnostics.at(-1)!.length, 1000);
   } finally {
     await store.close();
+  }
+});
+
+test('a fallback instance type is tried in every region after the first type found no capacity anywhere', async () => {
+  const store = new ComputeStore(':memory:');
+  const ec2 = fakeEc2();
+  const launch = ec2.port.launchSpotInstance.bind(ec2.port);
+  ec2.port.launchSpotInstance = async (input, signal) => {
+    if (input.instanceType === 'g4dn.xlarge') {
+      ec2.launches.push(input);
+      throw new Error('AWS EC2 RunInstances failed (InsufficientInstanceCapacity): no capacity');
+    }
+    return launch(input, signal);
+  };
+  const regionNetworks = {
+    'us-east-2': { subnetIds: ['subnet-0bedc9f4179d6205f'], securityGroupIds: ['sg-0e3ac45935e27429c'] },
+    'us-east-1': { subnetIds: ['subnet-067ecf91041a44411'], securityGroupIds: ['sg-02c88111a9073a681'], amiId: 'ami-0bbbbbbbbbbbbbbb2' },
+  };
+  const orchestrator = new ComputeOrchestrator({ store, ec2: ec2.port, s3: emptyS3, regionNetworks });
+  try {
+    const job = await store.create(jobInput({ instanceType: 'g4dn.xlarge', fallbackInstanceTypes: ['G6.xlarge', 'g4dn.xlarge'], candidateRegions: ['us-east-2', 'us-east-1'] }));
+    assert.deepEqual(job.compute.fallbackInstanceTypes, ['g6.xlarge'], 'normalized; the first type is not repeated');
+    const plain = await store.create(jobInput({ instanceType: 'g4dn.xlarge', candidateRegions: ['us-east-2', 'us-east-1'], s3ArtifactPrefix: 'models/smf-tiny-v1/run-plain' }));
+    assert.notEqual(job.approvalFingerprint, plain.approvalFingerprint, 'fallback types are part of what is approved');
+
+    const launched = await orchestrator.approveAndLaunch(job.id, job.approvalFingerprint, 'ok');
+    assert.equal(launched.status, 'running', launched.failureReason ?? '');
+    assert.equal(launched.instance?.instanceType, 'g6.xlarge');
+    assert.deepEqual(ec2.launches.map((l) => `${l.instanceType}@${l.region}`), ['g4dn.xlarge@us-east-2', 'g4dn.xlarge@us-east-1', 'g6.xlarge@us-east-2']);
+
+    // When no type has capacity, the reason names every type.
+    ec2.port.launchSpotInstance = async () => { throw new Error('AWS EC2 RunInstances failed (InsufficientInstanceCapacity): no capacity'); };
+    const none = await store.create(jobInput({ instanceType: 'g4dn.xlarge', fallbackInstanceTypes: ['g6.xlarge'], candidateRegions: ['us-east-2', 'us-east-1'], s3ArtifactPrefix: 'models/smf-tiny-v1/run-none' }));
+    const failed = await orchestrator.approveAndLaunch(none.id, none.approvalFingerprint, 'ok');
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.failureReason!, /No Spot capacity for g4dn\.xlarge, g6\.xlarge in 4 placement attempt\(s\)/);
+    assert.match(failed.failureReason!, /g6\.xlarge us-east-1\/subnet-067ecf91041a44411: InsufficientInstanceCapacity/);
+
+    await assert.rejects(store.create(jobInput({ fallbackInstanceTypes: [] })), /1\.\.4/);
+    await assert.rejects(store.create(jobInput({ fallbackInstanceTypes: ['not a type'] })), /Invalid fallback/);
+  } finally {
+    await store.close();
+  }
+});
+
+test('a job that names no candidate regions gets every region the registry can launch in; a listed set is kept', async () => {
+  const store = new ComputeStore(':memory:');
+  const orchestrator = new ComputeOrchestrator({
+    store,
+    ec2: fakeEc2().port,
+    s3: emptyS3,
+    regionNetworks: {
+      'ap-northeast-2': { amiSsmParameter: DLAMI_PARAM },
+      'us-east-2': { subnetIds: ['subnet-0bedc9f4179d6205f'] },
+      'us-east-1': { subnetIds: ['subnet-067ecf91041a44411'] },
+      'us-west-2': { subnetIds: ['subnet-006db27c1474a743f'] },
+    },
+  });
+  assert.deepEqual(orchestrator.defaultCandidateRegions(), ['us-east-2', 'us-east-1', 'us-west-2'], 'a region without subnets is left out');
+  const app = Fastify();
+  const projects = new ProjectStore(':memory:');
+  const token = 't'.repeat(32);
+  registerComputeRoutes(app, { auth: { operatorToken: token, workerToken: 'w'.repeat(32), projects }, store, projects, orchestrator });
+  const post = async (compute: Partial<CreateComputeJob['compute']>) =>
+    (await app.inject({ method: 'POST', url: '/api/compute/jobs', headers: { authorization: `Bearer ${token}` }, payload: jobInput(compute) })).json() as { compute: CreateComputeJob['compute'] };
+  try {
+    assert.deepEqual((await post({ region: 'us-east-1' })).compute.candidateRegions, ['us-east-1', 'us-east-2', 'us-west-2'], 'the named region stays first');
+    assert.deepEqual((await post({ candidateRegions: ['us-east-2'], s3ArtifactPrefix: 'models/smf-tiny-v1/run-pinned' })).compute.candidateRegions, ['us-east-2'], 'a listed set pins the job');
+  } finally {
+    await app.close();
+    await store.close();
+    await projects.close();
   }
 });

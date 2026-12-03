@@ -48,6 +48,11 @@ export interface ComputeSpec {
   regionOverrides?: Record<string, RegionComputeOverride>;
   availabilityZoneId?: string;
   instanceType: string;
+  /**
+   * Other instance types to try, in order, when no candidate region has Spot capacity for `instanceType`.
+   * `maxHourlyPriceUsd` and `maxTotalCostMicros` apply to every type.
+   */
+  fallbackInstanceTypes?: string[];
   amiId: string;
   maxLifetimeMs: number;
   maxHourlyPriceUsd: number;

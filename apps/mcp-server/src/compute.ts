@@ -140,6 +140,7 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
             .optional(),
           availabilityZoneId: z.string().min(4).max(24).optional(),
           instanceType: z.string().min(3).max(40),
+          fallbackInstanceTypes: z.array(z.string().min(3).max(40)).min(1).max(4).optional(),
           amiId: z.string().regex(/^ami-[a-f0-9]{8,17}$/i),
           maxLifetimeMs: z.number().int().min(60_000).max(604_800_000),
           maxHourlyPriceUsd: z.number().positive().max(200),

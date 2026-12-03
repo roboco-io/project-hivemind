@@ -165,6 +165,9 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
       }
 
       let policyContext: Parameters<ComputeStore['create']>[1] = {};
+      // A job that names no candidate regions may launch in every region the registry can launch in
+      // (within the project's allowed regions). Listing `candidateRegions` pins the job to that list.
+      let defaultRegions = body.compute && body.compute.candidateRegions === undefined ? (orchestrator?.defaultCandidateRegions() ?? []) : [];
       if (targetProjectId && targetProjectId !== DEFAULT_PROJECT_ID) {
         const project = await projects.get(targetProjectId);
         assertProjectCapability(project, 'compute');
@@ -181,6 +184,7 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
         }
         const requestedRegions = [body.compute.region, ...(body.compute.candidateRegions ?? [])];
         assertProjectRegions(project, requestedRegions);
+        defaultRegions = defaultRegions.filter((r) => project.compute.allowedRegions.includes(r));
         policyContext = {
           allowedS3Prefixes: project.compute.s3ArtifactPrefixes,
           autoPublishRepoPrefixes: project.compute.autoPublishHfRepoPrefixes,
@@ -189,8 +193,10 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
         };
       }
 
+      const candidateRegions = defaultRegions.length ? [...new Set([body.compute.region, ...defaultRegions])].slice(0, 10) : [];
+      const compute = candidateRegions.length > 1 ? { ...body.compute, candidateRegions } : body.compute;
       const created = await store.create(
-        { ...body, ...(targetProjectId ? { projectId: targetProjectId } : {}) },
+        { ...body, compute, ...(targetProjectId ? { projectId: targetProjectId } : {}) },
         policyContext,
       );
       const job = orchestrator ? await orchestrator.planAtRegistration(created, AbortSignal.timeout(20_000)) : created;

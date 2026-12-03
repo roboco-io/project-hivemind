@@ -289,6 +289,18 @@ export function validateComputeSpec(
   if (!INSTANCE_TYPE_PATTERN.test(instanceType)) {
     throw new DomainError(`Invalid EC2 instanceType: ${spec.instanceType}`, 400);
   }
+  let fallbackInstanceTypes: string[] | undefined;
+  if (spec.fallbackInstanceTypes !== undefined) {
+    if (!Array.isArray(spec.fallbackInstanceTypes) || spec.fallbackInstanceTypes.length === 0 || spec.fallbackInstanceTypes.length > 4) {
+      throw new DomainError('compute.fallbackInstanceTypes must contain 1..4 EC2 instance types', 400);
+    }
+    fallbackInstanceTypes = [...new Set(spec.fallbackInstanceTypes.map((t) => {
+      const clean = text(t, 'compute.fallbackInstanceTypes[]', 40).toLowerCase();
+      if (!INSTANCE_TYPE_PATTERN.test(clean)) throw new DomainError(`Invalid fallback EC2 instanceType: ${t}`, 400);
+      return clean;
+    }))].filter((t) => t !== instanceType);
+    if (fallbackInstanceTypes.length === 0) fallbackInstanceTypes = undefined;
+  }
   const amiId = text(spec.amiId, 'compute.amiId', 32).toLowerCase();
   if (!AMI_PATTERN.test(amiId)) {
     throw new DomainError(`Invalid EC2 amiId: ${spec.amiId}`, 400);
@@ -394,6 +406,7 @@ export function validateComputeSpec(
     ...(regionOverrides ? { regionOverrides } : {}),
     ...(availabilityZoneId ? { availabilityZoneId } : {}),
     instanceType,
+    ...(fallbackInstanceTypes ? { fallbackInstanceTypes } : {}),
     amiId,
     maxLifetimeMs: spec.maxLifetimeMs,
     maxHourlyPriceUsd: spec.maxHourlyPriceUsd,
@@ -480,6 +493,7 @@ export function computeJobApprovalFingerprint(spec: {
         ...(spec.compute.regionOverrides ? { regionOverrides: spec.compute.regionOverrides } : {}),
         availabilityZoneId: spec.compute.availabilityZoneId ?? null,
         instanceType: spec.compute.instanceType,
+        ...(spec.compute.fallbackInstanceTypes ? { fallbackInstanceTypes: spec.compute.fallbackInstanceTypes } : {}),
         amiId: spec.compute.amiId,
         maxLifetimeMs: spec.compute.maxLifetimeMs,
         maxHourlyPriceUsd: spec.compute.maxHourlyPriceUsd,

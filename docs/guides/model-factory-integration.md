@@ -153,6 +153,12 @@ AWS가 용량을 회수하면 Control Plane 작업은 2분 전에 SIGTERM을 받
 
 작업이 `compute.candidateRegions`에 여러 리전을 적으면 Control Plane은 아래 "리전과 AZ 시도 순서"에서 정한 순서대로 리전을 시도한다. 서브넷, 보안 그룹과 AMI는 리전마다 다른 자원이므로, Control Plane은 리전마다 아래 순서로 값을 정한다.
 
+작업이 `compute.candidateRegions`를 적지 않으면, Control Plane은 등록할 때 후보 리전을 채운다. 후보는 작업의 `compute.region`과, 레지스트리에 서브넷이 등록된 모든 리전이다. 프로젝트 작업이면 그 프로젝트의 허용 리전 안으로 줄인다. 채운 목록은 작업에 저장되고 `approvalFingerprint`에 들어간다. 한 리전에서만 실행하려면 `candidateRegions`에 그 리전 하나만 적는다. 이렇게 하는 이유는 2026-12-02에 `compute.region` 하나만 적은 학습 요청 15건이 그 리전의 스팟 용량 부족으로 다른 리전을 시도하지 못하고 실패했기 때문이다.
+
+`compute.fallbackInstanceTypes`(1-4개)에는 대체 인스턴스 유형을 적는다. Control Plane은 먼저 `compute.instanceType`으로 모든 후보 리전과 서브넷을 시도한다. 모두 용량 부족이면 대체 유형을 적힌 순서대로 같은 방식으로 시도한다. 유형마다 배치 점수로 리전 순서를 다시 정한다. `maxHourlyPriceUsd`와 `maxTotalCostMicros`는 모든 유형에 똑같이 적용되므로, 가장 비싼 유형에 맞춰 적는다. 실제로 기동한 유형은 작업의 `instance.instanceType`에 남는다.
+
+Hub 리전(서울)의 레지스트리 항목은 Hub 스택이 채운다. 서브넷은 Hub VPC의 공개 서브넷이고, 보안 그룹은 학습 전용 그룹(`ModelFactoryTrainingSecurityGroupId`, 인바운드 없음, 아웃바운드 HTTPS만)이다. 이 그룹은 Control Plane 포트로 나갈 수 없다.
+
 1. 작업의 `compute.regionOverrides[<리전>]`에 적힌 값.
 2. 대상 리전이 작업의 `compute.region`과 같으면 작업의 `amiId`, `subnetId`, `securityGroupIds`.
 3. 운영자가 Control Plane 환경 변수 `HIVEMIND_MF_REGION_NETWORKS_JSON`에 등록한 리전별 기본값.
@@ -182,7 +188,7 @@ Control Plane은 작업을 등록할 때 순서를 계산해 작업의 `placemen
 
 순서는 최근 72시간의 점수로 정한다. 가장 낮은 점수가 높은 리전이 앞에 오고, 같으면 평균 점수, 최근 점수, 리전 스팟 가격 순서로 비교한다. 지금 점수가 높아도 최근에 점수가 떨어진 적이 있는 리전은 용량이 불안정하다고 보기 때문이다. AZ도 같은 기준으로 정렬한다. 점수가 없는 리전은 작업에 적힌 순서대로 뒤에 붙는다.
 
-이 순서는 작업의 `compute.region`과 `compute.candidateRegions`에 적힌 리전만 다시 정렬한다. 리전을 더하거나 빼지 않으므로 `approvalFingerprint`에 넣지 않는다. 작업의 `compute.region`은 `candidateRegions`에 없어도 항상 후보에 들어간다.
+이 순서는 작업의 `compute.region`과 `compute.candidateRegions`에 적힌 리전(적지 않았으면 등록 때 채운 리전)만 다시 정렬한다. 리전을 더하거나 빼지 않으므로 `approvalFingerprint`에 넣지 않는다. 작업의 `compute.region`은 `candidateRegions`에 없어도 항상 후보에 들어간다.
 
 리전 안에서 Control Plane은 서브넷의 AZ ID를 `ec2:DescribeSubnets`로 조회해, 계획한 AZ 순서대로 서브넷을 시도한다. AZ 이름(`us-east-2a`)은 계정마다 다른 물리 AZ를 가리키므로 AZ ID(`use2-az1`)로 비교한다. 서브넷 조회가 실패하면 서브넷은 적힌 순서대로 시도한다. 작업이 `compute.availabilityZoneId`를 적었으면 `compute.region`에서는 그 AZ를 먼저 시도한다.
 

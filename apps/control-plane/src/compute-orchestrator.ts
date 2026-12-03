@@ -306,6 +306,13 @@ export class ComputeOrchestrator {
     }
   }
 
+  /** Regions the registry can launch in (it has subnets there). Used when a job names no candidate regions. */
+  defaultCandidateRegions(): string[] {
+    return Object.entries(this.options.regionNetworks ?? {})
+      .filter(([, defaults]) => (defaults.subnetIds?.length ?? 0) > 0)
+      .map(([region]) => region);
+  }
+
   async planPlacement(job: ComputeJob, signal?: AbortSignal): Promise<ComputePlacementPlan> {
     const feed = this.options.spotFeed;
     const [snapshot, live] = await Promise.all([
@@ -389,13 +396,15 @@ export class ComputeOrchestrator {
         // Audit only.
       }
     }
-    const rankedTargets: { region: string; azIds: string[] }[] = plan.regions.map((entry) => ({
-      region: entry.region,
-      azIds:
-        entry.region === approved.compute.region && approved.compute.availabilityZoneId
-          ? [approved.compute.availabilityZoneId]
-          : entry.azs.map((az) => az.azId),
-    }));
+    const targetsOf = (ranked: ComputePlacementPlan): { region: string; azIds: string[] }[] =>
+      ranked.regions.map((entry) => ({
+        region: entry.region,
+        azIds:
+          entry.region === approved.compute.region && approved.compute.availabilityZoneId
+            ? [approved.compute.availabilityZoneId]
+            : entry.azs.map((az) => az.azId),
+      }));
+    const instanceTypes = [approved.compute.instanceType, ...(approved.compute.fallbackInstanceTypes ?? [])];
 
     const nowMs = this.now();
     const expiresAtIso = new Date(nowMs + approved.compute.maxLifetimeMs).toISOString();
@@ -424,115 +433,122 @@ export class ComputeOrchestrator {
       };
 
       const attemptErrors: string[] = [];
-      for (const target of rankedTargets) {
-        const override = approved.compute.regionOverrides?.[target.region];
-        const defaults = this.options.regionNetworks?.[target.region];
-        const isPrimaryRegion = target.region === approved.compute.region;
-        let amiId = override?.amiId ?? (isPrimaryRegion ? approved.compute.amiId : undefined) ?? defaults?.amiId;
-        if (!amiId && defaults?.amiSsmParameter && this.options.amiResolver) {
-          try {
-            amiId = await this.options.amiResolver.resolveAmiId(target.region, defaults.amiSsmParameter, signal);
-          } catch (resolveError) {
-            const msg = resolveError instanceof Error ? resolveError.message : String(resolveError);
-            attemptErrors.push(`${target.region}: AMI lookup failed: ${msg}`);
-            this.reportPlacementAttempt({
-              jobId: approved.id,
-              region: target.region,
-              outcome: 'ami_lookup_failed',
-              detail: msg,
-            });
-            continue;
-          }
-        }
-        amiId ??= approved.compute.amiId;
-        const securityGroupIds =
-          override?.securityGroupIds ??
-          (isPrimaryRegion ? approved.compute.securityGroupIds : undefined) ??
-          defaults?.securityGroupIds ??
-          approved.compute.securityGroupIds;
-        const candidateSubnets: (string | undefined)[] =
-          override?.subnetIds?.length
-            ? override.subnetIds
-            : isPrimaryRegion && approved.compute.subnetId
-              ? [approved.compute.subnetId]
-              : defaults?.subnetIds?.length
-                ? defaults.subnetIds
-                : approved.compute.subnetId
-                  ? [approved.compute.subnetId]
-                  : [undefined];
-
-        let orderedSubnets = candidateSubnets;
-        const listedSubnets = candidateSubnets.filter((id): id is string => id !== undefined);
-        if (listedSubnets.length > 1 && target.azIds.length > 0 && this.options.ec2.describeSubnetAzIds) {
-          try {
-            const subnetAzIds = await this.options.ec2.describeSubnetAzIds(target.region, listedSubnets, signal);
-            orderedSubnets = orderSubnetsByPlannedAzs(listedSubnets, subnetAzIds, target.azIds);
-          } catch {
-            // Keep listed order.
-          }
-        }
-
-        for (const subnetId of orderedSubnets) {
-          try {
-            const launched = await this.options.ec2.launchSpotInstance(
-              {
+      for (const instanceType of instanceTypes) {
+        // Each fallback type gets its own ranking; its scores differ from the first type's.
+        const typePlan =
+          instanceType === approved.compute.instanceType
+            ? plan
+            : await this.planPlacement({ ...approved, compute: { ...approved.compute, instanceType } }, signal).catch(() => plan);
+        const typeLabel = instanceTypes.length > 1 ? `${instanceType} ` : '';
+        for (const target of targetsOf(typePlan)) {
+          const override = approved.compute.regionOverrides?.[target.region];
+          const defaults = this.options.regionNetworks?.[target.region];
+          const isPrimaryRegion = target.region === approved.compute.region;
+          let amiId = override?.amiId ?? (isPrimaryRegion ? approved.compute.amiId : undefined) ?? defaults?.amiId;
+          if (!amiId && defaults?.amiSsmParameter && this.options.amiResolver) {
+            try {
+              amiId = await this.options.amiResolver.resolveAmiId(target.region, defaults.amiSsmParameter, signal);
+            } catch (resolveError) {
+              const msg = resolveError instanceof Error ? resolveError.message : String(resolveError);
+              attemptErrors.push(`${typeLabel}${target.region}: AMI lookup failed: ${msg}`);
+              this.reportPlacementAttempt({
                 jobId: approved.id,
-                projectId: approved.projectId,
-                workloadId: approved.workloadId,
-                modelId: approved.workloadId,
                 region: target.region,
-                ...(!subnetId && target.azIds[0] ? { availabilityZoneId: target.azIds[0] } : {}),
-                instanceType: approved.compute.instanceType,
-                amiId,
-                maxHourlyPriceUsd: approved.compute.maxHourlyPriceUsd,
-                expiresAtIso,
-                ...(subnetId ? { subnetId } : {}),
-                ...(securityGroupIds ? { securityGroupIds } : {}),
-                ...(instanceProfileArn ? { instanceProfileArn } : {}),
-                ...(userDataScript !== undefined ? { userDataScript } : {}),
-                ...(approved.compute.rootVolumeGb !== undefined ? { rootVolumeGb: approved.compute.rootVolumeGb } : {}),
-                extraTags,
-              },
-              signal,
-            );
+                outcome: 'ami_lookup_failed',
+                detail: msg,
+              });
+              continue;
+            }
+          }
+          amiId ??= approved.compute.amiId;
+          const securityGroupIds =
+            override?.securityGroupIds ??
+            (isPrimaryRegion ? approved.compute.securityGroupIds : undefined) ??
+            defaults?.securityGroupIds ??
+            approved.compute.securityGroupIds;
+          const candidateSubnets: (string | undefined)[] =
+            override?.subnetIds?.length
+              ? override.subnetIds
+              : isPrimaryRegion && approved.compute.subnetId
+                ? [approved.compute.subnetId]
+                : defaults?.subnetIds?.length
+                  ? defaults.subnetIds
+                  : approved.compute.subnetId
+                    ? [approved.compute.subnetId]
+                    : [undefined];
 
-            this.reportPlacementAttempt({
-              jobId: approved.id,
-              region: launched.region,
-              ...(subnetId ? { subnetId } : {}),
-              amiId: launched.amiId,
-              outcome: 'launched',
-            });
-            return await this.options.store.recordInstanceLaunched(approved.id, {
-              region: launched.region,
-              availabilityZone: launched.availabilityZone,
-              instanceId: launched.instanceId,
-              instanceType: launched.instanceType,
-              amiId: launched.amiId,
-              expiresAt: expiresAtIso,
-              nextWakeAt,
-            });
-          } catch (attemptError) {
-            const msg = attemptError instanceof Error ? attemptError.message : String(attemptError);
-            const code = /\(([A-Za-z.]+)\)/.exec(msg)?.[1] ?? msg.slice(0, 80);
-            attemptErrors.push(`${target.region}${subnetId ? `/${subnetId}` : ''}: ${code}`);
-            const failover = /InsufficientInstanceCapacity|SpotMaxPriceTooLow|Unsupported|MaxSpotInstanceCountExceeded/i.test(msg);
-            this.reportPlacementAttempt({
-              jobId: approved.id,
-              region: target.region,
-              ...(subnetId ? { subnetId } : {}),
-              amiId,
-              outcome: failover ? 'capacity_failover' : 'fatal',
-              detail: msg,
-            });
-            if (!failover) {
-              throw attemptError;
+          let orderedSubnets = candidateSubnets;
+          const listedSubnets = candidateSubnets.filter((id): id is string => id !== undefined);
+          if (listedSubnets.length > 1 && target.azIds.length > 0 && this.options.ec2.describeSubnetAzIds) {
+            try {
+              const subnetAzIds = await this.options.ec2.describeSubnetAzIds(target.region, listedSubnets, signal);
+              orderedSubnets = orderSubnetsByPlannedAzs(listedSubnets, subnetAzIds, target.azIds);
+            } catch {
+              // Keep listed order.
+            }
+          }
+
+          for (const subnetId of orderedSubnets) {
+            try {
+              const launched = await this.options.ec2.launchSpotInstance(
+                {
+                  jobId: approved.id,
+                  projectId: approved.projectId,
+                  workloadId: approved.workloadId,
+                  modelId: approved.workloadId,
+                  region: target.region,
+                  ...(!subnetId && target.azIds[0] ? { availabilityZoneId: target.azIds[0] } : {}),
+                  instanceType,
+                  amiId,
+                  maxHourlyPriceUsd: approved.compute.maxHourlyPriceUsd,
+                  expiresAtIso,
+                  ...(subnetId ? { subnetId } : {}),
+                  ...(securityGroupIds ? { securityGroupIds } : {}),
+                  ...(instanceProfileArn ? { instanceProfileArn } : {}),
+                  ...(userDataScript !== undefined ? { userDataScript } : {}),
+                  ...(approved.compute.rootVolumeGb !== undefined ? { rootVolumeGb: approved.compute.rootVolumeGb } : {}),
+                  extraTags,
+                },
+                signal,
+              );
+
+              this.reportPlacementAttempt({
+                jobId: approved.id,
+                region: launched.region,
+                ...(subnetId ? { subnetId } : {}),
+                amiId: launched.amiId,
+                outcome: 'launched',
+              });
+              return await this.options.store.recordInstanceLaunched(approved.id, {
+                region: launched.region,
+                availabilityZone: launched.availabilityZone,
+                instanceId: launched.instanceId,
+                instanceType: launched.instanceType,
+                amiId: launched.amiId,
+                expiresAt: expiresAtIso,
+                nextWakeAt,
+              });
+            } catch (attemptError) {
+              const msg = attemptError instanceof Error ? attemptError.message : String(attemptError);
+              const code = /\(([A-Za-z.]+)\)/.exec(msg)?.[1] ?? msg.slice(0, 80);
+              attemptErrors.push(`${typeLabel}${target.region}${subnetId ? `/${subnetId}` : ''}: ${code}`);
+              const failover = /InsufficientInstanceCapacity|SpotMaxPriceTooLow|Unsupported|MaxSpotInstanceCountExceeded/i.test(msg);
+              this.reportPlacementAttempt({
+                jobId: approved.id,
+                region: target.region,
+                ...(subnetId ? { subnetId } : {}),
+                amiId,
+                outcome: failover ? 'capacity_failover' : 'fatal',
+                detail: msg,
+              });
+              if (!failover) {
+                throw attemptError;
+              }
             }
           }
         }
       }
-
-      throw new Error(`No Spot capacity for ${approved.compute.instanceType} in ${attemptErrors.length} placement attempt(s): ${attemptErrors.join(' | ')}`);
+      throw new Error(`No Spot capacity for ${instanceTypes.join(', ')} in ${attemptErrors.length} placement attempt(s): ${attemptErrors.join(' | ')}`);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       return await this.options.store.fail(approved.id, `EC2 Spot launch failed: ${msg}`);
