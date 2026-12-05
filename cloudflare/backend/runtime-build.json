@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "digest": "d44bba00d5f3f31aae56cbd532be3dc003be8d8f11d95fa224649c8b5ff6e433",
+  "digest": "8b7e761832c87b76c4f6f8c4a771833a2bbdc464205c9ba48a41c2b19f2a2207",
   "files": {
     ".dockerignore": "de83695a16eda0fca3d47bb8bb7250569cf0d8b88bc736ccf7dffcc5bfde8a53",
     "backend/Dockerfile": "18bb8783cbd8826cacb1bd99d49410730f30cc99739c03b5fdf31dbe1f04a5c5",
@@ -14,8 +14,8 @@
     "backend/native/namespace-guard.c": "3ea7255d8c3253cbd6d5f258b72317fc38dc83fa059ba54c9f713c9f2610fc9b",
     "backend/native/namespace-probe.c": "9a9c924c30793b69a92bfcfd9340342fd9169d243968bdbe6bd0a8441ba0a298",
     "backend/native/proc-guard.c": "7647b249f5fba9c47108d00af40165e9ef696df9bba0b1c9b9dc1a2a58315c9a",
-    "backend/package-lock.json": "87ba790f59a8d1a5f6e831879124200e8a1e47a1dc11e6bfda915feadf25e029",
-    "backend/package.json": "54a233eb565156db8b2eb95529e4a27a99d516a835d59df34d3c11f36e2af86f",
+    "backend/package-lock.json": "e9e2a977d1295a9f4503ce98c5456afedb357f1c25214919dd964da70123b660",
+    "backend/package.json": "e7dce85d58d11069171fced393a42b45a2b3d8c2fe66ba1c14bc09fc1a626fd7",
     "backend/scripts/runtime-build.ts": "55267b1a4220504b76e53cb6dc7585b0e4d54073fe1af1201390567f69c70f7b",
     "backend/src/autonomous-cloud-protocol.ts": "2fbc5eb4995038e95e96103d1eb2ca43d8cc3a4c57118a939c52cdb87ec35e3e",
     "backend/src/autonomous-cloud.ts": "0b822b205c2a30e423b136bdfe918d47fc75389a2fb1cad04de0aa4043184319",
