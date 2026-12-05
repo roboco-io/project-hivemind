@@ -235,7 +235,7 @@ export function buildApp(options: AppOptions = {}) {
       if (wakeInFlight) return;
       wakeInFlight = true;
       void computeOrchestrator
-        .wakeDueJobs(AbortSignal.timeout(45_000))
+        .wakeDueJobs(AbortSignal.timeout(360_000))
         .catch((err) => {
           console.error(JSON.stringify({ event: 'hivemind.compute_wake_poll.error', message: err instanceof Error ? err.message : String(err) }));
         })

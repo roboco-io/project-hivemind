@@ -363,7 +363,7 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
       if (!orchestrator) {
         throw new DomainError('Compute EC2 wake orchestrator is unavailable in local mock mode', 503);
       }
-      return orchestrator.wakeJob(job.id, AbortSignal.timeout(30_000));
+      return orchestrator.wakeJob(job.id, AbortSignal.timeout(120_000));
     },
   );
 

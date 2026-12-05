@@ -205,7 +205,7 @@ export function createAwsS3ArtifactsPort(config: AwsS3ArtifactsConfig): S3Object
         method: 'PUT',
         headers: signed.headers,
         redirect: 'error',
-        signal: signal ?? AbortSignal.timeout(120_000),
+        signal: signal ?? AbortSignal.timeout(300_000),
       });
       // CopyObject can answer 200 and still carry an <Error> body when the copy fails part way.
       const text = await response.text();

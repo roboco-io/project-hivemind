@@ -145,13 +145,53 @@ export interface ComputeOrchestratorOptions {
   amiResolver?: PublicAmiResolverPort;
   onPlacementAttempt?: (attempt: PlacementAttemptRecord) => void;
   wakeIntervalMs?: number;
+  /** Maximum duration for promoting staged S3 artifacts to the approved job prefix (default: 300_000ms). */
+  stagingPromotionTimeoutMs?: number;
+  /** Bounded parallel S3 CopyObject concurrency during staging promotion (default: 4, range 1..8). */
+  stagingCopyConcurrency?: number;
   now?: () => number;
   trainingRoleId?: string;
   notify?: (kind: 'release_published' | 'release_failed' | 'budget_exhausted', subject: string, message: string) => Promise<void>;
 }
 
 const MAX_INLINE_INPUT_VERIFY_BYTES = 5 * 1024 * 1024;
+const DEFAULT_STAGING_PROMOTION_TIMEOUT_MS = 300_000;
+const DEFAULT_STAGING_COPY_CONCURRENCY = 4;
+const MAX_STAGING_PROMOTION_DEFERS = 5;
+const STAGING_DEFER_RETRY_MS = 15_000;
 const STAGING_ROLE_ID = /^AROA[A-Z0-9]{12,124}$/;
+
+type S3ReceiptLoadResult =
+  | { status: 'loaded'; receipt: ComputeArtifactReceipt }
+  | { status: 'absent' }
+  | { status: 'deferred'; reason: string };
+
+function isAbortOrTransientS3Error(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) return true;
+  const msg = error instanceof Error ? error.message : String(error);
+  return /\b(?:AbortError|TimeoutError|timed out|aborted|ECONNRESET|ETIMEDOUT|HTTP 5\d\d|HTTP 429|ServiceUnavailable|SlowDown|InternalError)\b/i.test(msg);
+}
+
+async function runWithConcurrency<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let index = 0;
+  let firstError: unknown = null;
+  const runners = Array.from({ length: limit }, async () => {
+    while (index < items.length && firstError === null) {
+      const current = index++;
+      try {
+        await worker(items[current]!);
+      } catch (error) {
+        if (firstError === null) firstError = error;
+        return;
+      }
+    }
+  });
+  await Promise.all(runners);
+  if (firstError !== null) throw firstError;
+}
 
 export function stagingPrefixBase(roleId: string): string {
   return `staging/${roleId}:`;
@@ -242,10 +282,14 @@ const PUBLISH_TIMEOUT_MS = 30 * 60_000;
 export class ComputeOrchestrator {
   private readonly publishing = new Set<string>();
   private readonly wakeIntervalMs: number;
+  private readonly stagingPromotionTimeoutMs: number;
+  private readonly stagingCopyConcurrency: number;
   private readonly now: () => number;
 
   constructor(private readonly options: ComputeOrchestratorOptions) {
     this.wakeIntervalMs = options.wakeIntervalMs ?? 300_000;
+    this.stagingPromotionTimeoutMs = Math.max(1_000, options.stagingPromotionTimeoutMs ?? DEFAULT_STAGING_PROMOTION_TIMEOUT_MS);
+    this.stagingCopyConcurrency = Math.max(1, Math.min(8, Math.trunc(options.stagingCopyConcurrency ?? DEFAULT_STAGING_COPY_CONCURRENCY)));
     this.now = options.now ?? Date.now;
   }
 
@@ -595,52 +639,86 @@ export class ComputeOrchestrator {
     }
   }
 
-  private async readReceiptAt(prefix: string, signal?: AbortSignal): Promise<ComputeArtifactReceipt | null> {
+  private async readReceiptAt(prefix: string, signal?: AbortSignal): Promise<S3ReceiptLoadResult> {
     try {
       const raw = await this.options.s3.getObject(`${prefix}/receipt.json`, undefined, signal);
       const parsed = JSON.parse(Buffer.from(raw).toString('utf8')) as ComputeArtifactReceipt;
       if (this.options.s3.headObject && Array.isArray(parsed.files)) {
-        for (const file of parsed.files) {
+        await runWithConcurrency(parsed.files, this.stagingCopyConcurrency, async (file) => {
           const objKey = `${prefix}/${file.path}`;
-          const head = await this.options.s3.headObject(objKey, signal);
+          const head = await this.options.s3.headObject!(objKey, signal);
           if (head.contentLength !== file.sizeBytes) {
             throw new Error(`Artifact size mismatch for ${objKey}: expected ${file.sizeBytes}, got ${head.contentLength}`);
           }
-        }
+        });
       }
-      return parsed;
-    } catch {
-      return null;
+      return { status: 'loaded', receipt: parsed };
+    } catch (error) {
+      if (isAbortOrTransientS3Error(error, signal)) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { status: 'deferred', reason: `S3 receipt check interrupted at ${prefix}: ${message}` };
+      }
+      return { status: 'absent' };
     }
   }
 
-  private async tryLoadS3Receipt(job: ComputeJob, signal?: AbortSignal): Promise<ComputeArtifactReceipt | null> {
+  /**
+   * Loads an artifact receipt from the approved job prefix or promotes a verified receipt from the
+   * instance staging folder (`staging/<roleId>:<instanceId>`).
+   *
+   * Distinguishes `absent` (no valid receipt exists) from `deferred` (a valid staged receipt exists or
+   * S3 lookup was aborted/timed out transiently) so multi-GB CopyObject timeouts never falsely fail a
+   * completed job as "without S3 artifact receipt" (#26). Already-copied files of matching size are skipped
+   * on retry, and copies run with bounded parallelism (`stagingCopyConcurrency`).
+   */
+  private async tryLoadS3Receipt(job: ComputeJob, signal?: AbortSignal): Promise<S3ReceiptLoadResult> {
     const direct = await this.readReceiptAt(job.compute.s3ArtifactPrefix, signal);
-    if (direct) return direct;
+    if (direct.status === 'loaded' || direct.status === 'deferred') return direct;
     const roleId = this.options.trainingRoleId;
-    if (!roleId || !job.instance || !this.options.s3.copyObject) return null;
+    if (!roleId || !job.instance || !this.options.s3.copyObject) return { status: 'absent' };
     const staging = `${stagingPrefixBase(roleId)}${job.instance.instanceId}`;
-    const staged = await this.readReceiptAt(staging, signal);
-    if (!staged || staged.s3Prefix !== staging || staged.jobId !== job.id || !Array.isArray(staged.files)) return null;
+    const stagedResult = await this.readReceiptAt(staging, signal);
+    if (stagedResult.status !== 'loaded') return stagedResult;
+    const staged = stagedResult.receipt;
+    if (staged.s3Prefix !== staging || staged.jobId !== job.id || !Array.isArray(staged.files)) {
+      return { status: 'absent' };
+    }
+    const promotionTimeout = AbortSignal.timeout(this.stagingPromotionTimeoutMs);
+    const copySignal = signal ? AbortSignal.any([signal, promotionTimeout]) : promotionTimeout;
     try {
-      for (const file of staged.files) {
-        await this.options.s3.copyObject(`${staging}/${file.path}`, `${job.compute.s3ArtifactPrefix}/${file.path}`, signal);
-      }
+      await runWithConcurrency(staged.files, this.stagingCopyConcurrency, async (file) => {
+        const dst = `${job.compute.s3ArtifactPrefix}/${file.path}`;
+        if (this.options.s3.headObject) {
+          try {
+            const existing = await this.options.s3.headObject(dst, copySignal);
+            if (existing.contentLength === file.sizeBytes) {
+              return;
+            }
+          } catch (headError) {
+            if (isAbortOrTransientS3Error(headError, copySignal)) throw headError;
+            // Destination object does not exist yet; proceed to copy.
+          }
+        }
+        await this.options.s3.copyObject!(`${staging}/${file.path}`, dst, copySignal);
+      });
       const promoted: ComputeArtifactReceipt = { ...staged, s3Prefix: job.compute.s3ArtifactPrefix };
       await this.options.s3.putObject(
         `${job.compute.s3ArtifactPrefix}/receipt.json`,
         new TextEncoder().encode(JSON.stringify(promoted, null, 2)),
         'application/json',
-        signal,
+        copySignal,
       );
-      return promoted;
+      return { status: 'loaded', receipt: promoted };
     } catch (error) {
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
       console.error(JSON.stringify({
         event: 'hivemind.compute_staging_copy.error',
         jobId: job.id,
-        message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+        stagedFiles: staged.files.length,
+        aborted: copySignal.aborted,
+        message,
       }));
-      return null;
+      return { status: 'deferred', reason: message };
     }
   }
 
@@ -696,10 +774,11 @@ export class ComputeOrchestrator {
       ...(forcedReason ? { forcedTerminationReason: forcedReason, diagnostic: forcedReason } : {}),
     });
 
+    let receiptResult: S3ReceiptLoadResult = { status: 'absent' };
     if (!job.receipt) {
-      const receipt = await this.tryLoadS3Receipt(job, signal);
-      if (receipt) {
-        job = await this.options.store.recordArtifactReceipt(job.id, receipt);
+      receiptResult = await this.tryLoadS3Receipt(job, signal);
+      if (receiptResult.status === 'loaded') {
+        job = await this.options.store.recordArtifactReceipt(job.id, receiptResult.receipt);
       }
     }
 
@@ -717,10 +796,27 @@ export class ComputeOrchestrator {
     }
 
     if (isEnded && !job.receipt && job.status === 'running') {
-      const reason =
-        forcedReason ??
-        `EC2 Spot instance ${job.instance!.instanceId} ended (${effectiveState}) without S3 artifact receipt${described.stateReason ? `: ${described.stateReason}` : ''}`;
-      job = await this.options.store.fail(job.id, reason);
+      if (receiptResult.status === 'deferred') {
+        const priorDefers = job.diagnostics.filter((d) => d.startsWith('Staging artifact promotion deferred')).length;
+        if (priorDefers < MAX_STAGING_PROMOTION_DEFERS) {
+          const retryAt = new Date(nowMs + Math.min(this.wakeIntervalMs, STAGING_DEFER_RETRY_MS)).toISOString();
+          job = await this.options.store.recordWakeUpdate(job.id, {
+            state: effectiveState,
+            nextWakeAt: retryAt,
+            diagnostic: `Staging artifact promotion deferred (attempt ${priorDefers + 1}/${MAX_STAGING_PROMOTION_DEFERS}, will retry): ${receiptResult.reason.slice(0, 300)}`,
+          });
+        } else {
+          job = await this.options.store.fail(
+            job.id,
+            `Staging artifact promotion failed after ${MAX_STAGING_PROMOTION_DEFERS} attempts: ${receiptResult.reason.slice(0, 300)}`,
+          );
+        }
+      } else {
+        const reason =
+          forcedReason ??
+          `EC2 Spot instance ${job.instance!.instanceId} ended (${effectiveState}) without S3 artifact receipt${described.stateReason ? `: ${described.stateReason}` : ''}`;
+        job = await this.options.store.fail(job.id, reason);
+      }
     }
 
     return job;
