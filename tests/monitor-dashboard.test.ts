@@ -1034,9 +1034,21 @@ test('HUD renders SVG cost charts without innerHTML, inbox cards, slide-over dra
   assert.match(ui.get('overview-project-dashboards-body').textContent, /SMF SFT-v4 통과/);
   assert.match(ui.get('overview-project-dashboards-body').textContent, /74\.2%/);
 
+  // Per-project budget breakdown renders in both Overview and Costs tabs
+  assert.equal(ui.get('legend-cap-label').textContent, '프로젝트 예산 합계');
+  assert.match(ui.get('overview-project-budgets').textContent, /Silicon Model Factory/);
+  assert.match(ui.get('overview-project-budgets').textContent, /Default Project/);
+  assert.match(ui.get('overview-project-budgets').textContent, /상한/);
+  assert.match(ui.get('costs-project-budgets-pill').textContent, /프로젝트 2개/);
+  assert.match(ui.get('costs-project-budgets').textContent, /Silicon Model Factory/);
+  assert.match(ui.get('costs-project-budgets').textContent, /단일 잡 상한/);
+
   // Filter to silicon-mf to verify full flexible widgets (pipeline, SVG chart, sparkline, board, markdown, log, sub-tabs) and safe https:// link filtering
   ui.get('project-filter').value = 'silicon-mf';
   await ui.get('project-filter').dispatch('change');
+  assert.equal(ui.get('legend-cap-label').textContent, '프로젝트 상한');
+  assert.match(ui.get('overview-project-budgets').textContent, /Silicon Model Factory/);
+  assert.ok(!ui.get('overview-project-budgets').textContent.includes('Default Project'));
   const dashBody = ui.get('overview-project-dashboards-body');
   assert.match(dashBody.textContent, /자율 루프 단계/);
   assert.match(dashBody.textContent, /벤치마크 추이/);

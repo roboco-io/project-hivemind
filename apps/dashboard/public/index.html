@@ -221,9 +221,10 @@
                 <span><i class="swatch settled"></i>정산 추정치 <strong id="legend-settled">미확정</strong></span>
                 <span><i class="swatch reserved"></i>활성 예약 상한 <strong id="legend-reserved">미확정</strong></span>
                 <span><i class="swatch remaining"></i>잔여 예산 <strong id="legend-remaining">미확정</strong></span>
-                <span><i class="swatch cap"></i>중앙 상한 <strong id="legend-cap">미확정</strong></span>
+                <span><i class="swatch cap"></i><span id="legend-cap-label">예산 합계</span> <strong id="legend-cap">미확정</strong></span>
               </div>
               <p class="help cost-disclaimer">예약 상한은 최대 확보분, 정산 금액은 실행 시간×시간당 상한가 추정치이며 실제 AWS·모델 청구서와 다릅니다.</p>
+              <div id="overview-project-budgets" class="project-budget-list" aria-label="프로젝트별 예산 현황"></div>
               <div id="overview-cost-chart" class="chart-host"></div>
             </section>
 
@@ -789,6 +790,19 @@
             </div>
             <p class="help cost-disclaimer">정산 금액은 실행 시간×시간당 상한가 추정치이며, 활성 예약은 최대 확보분입니다. 실제 AWS·모델 구독 청구서와 다릅니다.</p>
             <div id="costs-trend-chart" class="chart-host"></div>
+          </section>
+
+          <section class="monitor-card" aria-labelledby="costs-project-budgets-title">
+            <div class="section-title">
+              <div>
+                <p class="context">프로젝트별 컴퓨팅 예산 상한 · 정산 · 예약 · 잔여</p>
+                <h2 id="costs-project-budgets-title">프로젝트별 예산 현황</h2>
+              </div>
+              <span id="costs-project-budgets-pill" class="pill">집계 중</span>
+            </div>
+            <div id="costs-project-budgets" class="project-budget-grid">
+              <p class="empty">프로젝트 예산 정보를 불러오는 중입니다.</p>
+            </div>
           </section>
 
           <div class="costs-four-col">

@@ -1921,6 +1921,172 @@
     return Array.from(map.values());
   }
 
+  function buildProjectBudgetRows() {
+    const ledgerByProject = state.compute.ledger?.byProject || {};
+    const projectMap = new Map();
+    for (const p of state.projects.list) {
+      projectMap.set(p.id, p);
+    }
+    const ids = new Set();
+    if (state.projectFilter === 'all') {
+      for (const p of state.projects.list) ids.add(p.id);
+      for (const [pid, summary] of Object.entries(ledgerByProject)) {
+        const committed = (summary?.totalSettledMicros || 0) + (summary?.totalReservedMicros || 0);
+        if (projectMap.has(pid) || committed > 0 || (summary?.settledJobs || 0) > 0 || (summary?.activeReservations || 0) > 0) {
+          ids.add(pid);
+        }
+      }
+    } else {
+      ids.add(state.projectFilter);
+    }
+
+    const rows = [];
+    for (const id of ids) {
+      const proj = projectMap.get(id) || null;
+      const pl = ledgerByProject[id] || null;
+      const capMicros =
+        typeof proj?.budget?.computeBudgetCapMicros === 'number'
+          ? proj.budget.computeBudgetCapMicros
+          : typeof pl?.budgetCapMicros === 'number'
+            ? pl.budgetCapMicros
+            : null;
+      const settledMicros = typeof pl?.totalSettledMicros === 'number' ? pl.totalSettledMicros : 0;
+      const reservedMicros = typeof pl?.totalReservedMicros === 'number' ? pl.totalReservedMicros : 0;
+      const committedMicros = settledMicros + reservedMicros;
+      const remainingMicros =
+        capMicros !== null
+          ? Math.max(0, capMicros - committedMicros)
+          : typeof pl?.remainingBudgetMicros === 'number'
+            ? pl.remainingBudgetMicros
+            : null;
+      const pct = capMicros && capMicros > 0 ? Math.min(100, Math.round((committedMicros / capMicros) * 1000) / 10) : null;
+      const settledPct = capMicros && capMicros > 0 ? Math.min(100, (settledMicros / capMicros) * 100) : 0;
+      const reservedPct =
+        capMicros && capMicros > 0 ? Math.min(Math.max(0, 100 - settledPct), (reservedMicros / capMicros) * 100) : 0;
+      rows.push({
+        id,
+        name: proj?.name || (id === 'default' ? '기본 (미지정 프로젝트)' : id),
+        status: proj?.status || null,
+        isRegistered: Boolean(proj),
+        capMicros,
+        settledMicros,
+        reservedMicros,
+        committedMicros,
+        remainingMicros,
+        settledJobs: pl?.settledJobs || 0,
+        activeReservations: pl?.activeReservations || 0,
+        maxSingleJobCostMicros: proj?.budget?.maxSingleJobCostMicros ?? null,
+        maxDeliveryTaskBudgetMicros: proj?.budget?.maxDeliveryTaskBudgetMicros ?? null,
+        pct,
+        settledPct,
+        reservedPct,
+      });
+    }
+    rows.sort((a, b) => {
+      if (a.isRegistered !== b.isRegistered) return a.isRegistered ? -1 : 1;
+      const capDiff = (b.capMicros ?? -1) - (a.capMicros ?? -1);
+      if (capDiff !== 0) return capDiff;
+      return b.committedMicros - a.committedMicros || a.id.localeCompare(b.id);
+    });
+    return rows;
+  }
+
+  function renderProjectBudgets(container, options = {}) {
+    if (!container) return;
+    const compact = Boolean(options.compact);
+    const rows = buildProjectBudgetRows();
+    container.replaceChildren();
+    if (!rows.length) {
+      if (!compact) container.append(el('p', '등록된 프로젝트 예산 정보가 없습니다.', 'empty'));
+      return;
+    }
+
+    for (const row of rows) {
+      const item = el('div', undefined, 'project-budget-item' + (state.projectFilter === row.id ? ' active' : ''));
+      item.setAttribute('role', 'button');
+      item.setAttribute('tabindex', '0');
+      const onSelect = () => {
+        if (state.projectFilter === row.id && row.isRegistered) {
+          openDrawer('project', row.id);
+        } else {
+          setProjectFilter(row.id);
+        }
+      };
+      item.addEventListener('click', onSelect);
+      item.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect();
+        }
+      });
+
+      const head = el('div', undefined, 'project-budget-head');
+      const titleWrap = el('div', undefined, 'project-budget-title');
+      titleWrap.append(el('strong', safeText(row.name, 48)), el('span', safeText(row.id, 32), 'project-budget-id mono'));
+      if (row.status && row.status !== 'active') {
+        titleWrap.append(el('span', PROJECT_STATUS[row.status] || row.status, pillClass(row.status)));
+      }
+      const pctPill =
+        row.pct !== null
+          ? el(
+              'span',
+              row.pct.toFixed(1) + '%',
+              row.pct >= 90 ? 'pill tone-danger' : row.pct >= 75 ? 'pill tone-attention' : 'pill tone-success',
+            )
+          : el('span', '상한 미지정', 'pill');
+      head.append(titleWrap, pctPill);
+      item.append(head);
+
+      const meter = el('div', undefined, 'budget-meter compact');
+      meter.setAttribute('role', 'img');
+      meter.setAttribute(
+        'aria-label',
+        row.name + ' 예산 사용률 ' + (row.pct !== null ? row.pct.toFixed(1) + '%' : '상한 미지정'),
+      );
+      const settledSeg = el('div', undefined, 'budget-seg settled');
+      settledSeg.style.width = row.settledPct.toFixed(2) + '%';
+      const reservedSeg = el('div', undefined, 'budget-seg reserved');
+      reservedSeg.style.width = row.reservedPct.toFixed(2) + '%';
+      meter.append(settledSeg, reservedSeg);
+      item.append(meter);
+
+      const meta = el('div', undefined, 'project-budget-meta');
+      const usageSpan = el('span');
+      usageSpan.append(
+        el('span', '정산 '),
+        el('strong', formatUsd(row.settledMicros)),
+        el('span', ' · 예약 '),
+        el('strong', formatUsd(row.reservedMicros)),
+      );
+      const capSpan = el('span');
+      if (row.capMicros !== null) {
+        capSpan.append(
+          el('span', '잔여 '),
+          el('strong', formatUsd(row.remainingMicros)),
+          el('span', ' / 상한 '),
+          el('strong', formatUsd(row.capMicros)),
+        );
+      } else {
+        capSpan.append(el('span', '호스트 중앙 상한 적용'));
+      }
+      meta.append(usageSpan, capSpan);
+      item.append(meta);
+
+      if (!compact) {
+        const parts = ['정산 ' + row.settledJobs + '건', '활성 예약 ' + row.activeReservations + '건'];
+        if (typeof row.maxSingleJobCostMicros === 'number') {
+          parts.push('단일 잡 상한 ' + formatUsd(row.maxSingleJobCostMicros));
+        }
+        if (typeof row.maxDeliveryTaskBudgetMicros === 'number') {
+          parts.push('SW 전달 상한 ' + formatUsd(row.maxDeliveryTaskBudgetMicros));
+        }
+        item.append(el('p', parts.join(' · '), 'project-budget-submeta'));
+      }
+
+      container.append(item);
+    }
+  }
+
   function renderCosts() {
     const ledger = visibleLedger();
     const jobs = visibleComputeJobs();
@@ -1930,6 +2096,17 @@
       byId('costs-summary-pill').textContent =
         '정산 ' + formatUsd(ledger.totalSettledMicros) + ' · 예약 ' + formatUsd(ledger.totalReservedMicros);
     }
+
+    const budgetRows = buildProjectBudgetRows();
+    if (byId('costs-project-budgets-pill')) {
+      const cappedRows = budgetRows.filter((r) => r.capMicros !== null);
+      const capSum = cappedRows.reduce((sum, r) => sum + (r.capMicros || 0), 0);
+      byId('costs-project-budgets-pill').textContent =
+        cappedRows.length > 0
+          ? '프로젝트 ' + budgetRows.length + '개 · 예산 합계 ' + formatUsd(capSum)
+          : '프로젝트 ' + budgetRows.length + '개';
+    }
+    renderProjectBudgets(byId('costs-project-budgets'), { compact: false });
 
     if (ch) {
       const chartSource = jobs.length ? jobs : ledger?.jobs || [];
@@ -2064,6 +2241,10 @@
       byId('legend-reserved').textContent = formatUsd(reserved);
       byId('legend-remaining').textContent = formatUsd(remaining);
       byId('legend-cap').textContent = formatUsd(cap);
+      if (byId('legend-cap-label')) {
+        byId('legend-cap-label').textContent = capLabel.trim();
+      }
+      renderProjectBudgets(byId('overview-project-budgets'), { compact: true });
 
       const tbody = byId('monitor-ledger-body');
       if (tbody) {

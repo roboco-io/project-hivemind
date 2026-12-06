@@ -394,6 +394,7 @@ h4 { font-size: 12.5px; margin: 18px 0 8px; }
 
 /* BUDGET METER & SVG CHARTS */
 .budget-meter { height: 14px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 99px; overflow: hidden; display: flex; margin: 10px 0 12px; }
+.budget-meter.compact { height: 8px; margin: 6px 0 8px; }
 .budget-seg { height: 100%; transition: width 0.25s ease; }
 .budget-seg.settled { background: var(--blue); }
 .budget-seg.reserved { background: var(--amber); }
@@ -405,6 +406,19 @@ h4 { font-size: 12.5px; margin: 18px 0 8px; }
 .swatch.remaining { background: var(--surface-2); border: 1px solid var(--line); }
 .swatch.cap { background: var(--ink); }
 .cost-disclaimer { margin: 8px 0 14px; }
+
+.project-budget-list { display: flex; flex-direction: column; gap: 8px; margin: 0 0 14px; }
+.project-budget-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; margin-top: 8px; }
+.project-budget-item { background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease; }
+.project-budget-item:hover { border-color: var(--blue); }
+.project-budget-item.active { border-color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue); }
+.project-budget-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.project-budget-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.project-budget-title strong { font-size: 13px; color: var(--ink); }
+.project-budget-id { font-size: 11px; color: var(--muted); }
+.project-budget-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.project-budget-meta strong { color: var(--ink); font-weight: 600; }
+.project-budget-submeta { margin: 6px 0 0; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
 .chart-host { width: 100%; overflow-x: auto; }
 .hm-svg-chart { width: 100%; height: auto; display: block; }
