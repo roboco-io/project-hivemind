@@ -204,6 +204,15 @@ npm run bootstrap -- \
 
 전체 옵션은 `npm run bootstrap -- --help`로 본다. Claude Code와 Codex에서는 `hivemind-bootstrap` 스킬이 같은 명령을 단계별로 안내한다([스킬 원본](.agents/skills/hivemind-bootstrap/SKILL.md)).
 
+### 공유 워커 인증 갱신
+
+HIVEMIND 저장소에서 갱신할 제공자의 명령을 실행한다.
+
+- `make auth-codex` — 브라우저에서 공유 워커 계정으로 로그인한다.
+- `make auth-claude` — Claude CLI가 발급한 토큰을 터미널의 숨김 입력란에 붙여 넣는다.
+
+Python 3, 해당 제공자의 CLI, AWS CLI가 필요하다. 기본 AWS 프로필은 `roboco`, 리전은 `ap-northeast-2`이다. 명령은 Secrets Manager의 `hivemind-runtime/model-subscription-auth`에서 선택한 제공자의 인증을 갱신하고 새 버전을 다시 읽어 확인한다. 변경은 이 비밀값을 사용하는 모든 HIVEMIND 워커에 적용된다.
+
 ## 빠른 시작: 모의 실행
 
 Node.js 24 이상과 npm이 필요하다. 프로젝트 루트에서 실행한다.
@@ -435,6 +444,7 @@ npm run check
 실제 제공자 호출 여부와 결과는 해당 실행 검증 기록을 별도로 확인한다.
 
 - [아키텍처와 API](docs/architecture.md)
+- [HIVEMIND와 서비스의 책임](docs/guides/service-responsibilities.md)
 - [MVP 범위와 완료 조건](docs/mvp.md)
 - [장기 자율 작업: 중앙 정책·HTTP·mock과 남은 실행 범위](docs/autonomous-tasks.md)
 - [개발 로드맵](docs/roadmap.md)
