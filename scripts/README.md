@@ -13,6 +13,7 @@
 단계의 판단과 순서는 `lib/bootstrap.ts`에 있고, AWS·Docker·파일 접근은 `BootstrapSystem` 인터페이스 뒤에 있다. 그래서 `tests/bootstrap.test.ts`가 AWS 없이 순서, 건너뛰기, 재실행, 실패 처리를 검증한다. 로컬 MCP 설정은 아래의 설치 스크립트 2개를 그대로 호출한다. 설치 스크립트는 사람이 손으로 고친 `hivemind` 항목을 덮어쓰지 않고 거절하며, 부트스트랩은 그 메시지를 그대로 보고한다.
 
 `lib/aws-live.ts`는 실 AWS 실증 스크립트(`aws-*.ts`)가 함께 쓰는 Control Plane 기동·중지, SSM 터널, 유휴 상태 확인을 담는다.
+`aws-agy-ssm-login.ts`와 `lib/aws-agy-ssm-login.ts`는 AWS 영속 Antigravity(`agy`) Fargate+EFS 워커의 1회 SSM(ECS Exec) OOB 로그인(`agy acp --login`) 보조 CLI다(`make aws-agy-login`, [ADR-0015](../docs/adr/0015-aws-persistent-agy-worker.md)). `--dry-run`과 단위 테스트는 AWS 호출 없이 동작한다.
 
 ## 프로젝트 부트스트랩 (`npm run project:bootstrap`)
 

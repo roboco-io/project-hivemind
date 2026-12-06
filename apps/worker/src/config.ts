@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import type { AgyMode, AgyOutputFormat } from '../../../packages/adapters/src/agy.js';
+import { assertNoForbiddenAgyBillingEnv, type AgyMode, type AgyOutputFormat } from '../../../packages/adapters/src/agy.js';
 
 export type WorkerMode = 'local' | 'delivery';
 
@@ -26,6 +26,15 @@ export interface SelfHostedDeliverySettings {
   mode?: AgyMode;
   outputFormat?: AgyOutputFormat;
   sandbox?: boolean;
+  requireSandbox?: boolean;
+  requireAuthStore?: boolean;
+  strictAuthEnv?: boolean;
+  authHome?: string;
+  authLockFile?: string;
+  pollMs: number;
+  idleTimeoutMs?: number;
+  maxLifetimeMs?: number;
+  exitOnAuthExpired?: boolean;
   timeoutMs: number;
   leaseMs: number;
   heartbeatMs: number;
@@ -70,11 +79,18 @@ function agyOutputFormat(value: string | undefined): AgyOutputFormat {
   }
   return fmt;
 }
-function agySandbox(value: string | undefined): boolean {
-  if (value === undefined || value === '') return true;
+function boolFlag(value: string | undefined, fallback: boolean, name: string): boolean {
+  if (value === undefined || value === '') return fallback;
   if (value === 'true' || value === '1') return true;
   if (value === 'false' || value === '0') return false;
-  throw new Error('HIVEMIND_AGY_SANDBOX must be true or false');
+  throw new Error(`${name} must be true or false`);
+}
+function optionalTimeout(value: string | undefined, name: string, min = 1000, max = 86_400_000): number | undefined {
+  if (value === undefined || value === '') return undefined;
+  return timeout(value, min, name, min, max);
+}
+function agySandbox(value: string | undefined): boolean {
+  return boolFlag(value, true, 'HIVEMIND_AGY_SANDBOX');
 }
 export function loadWorkerSettings(env: NodeJS.ProcessEnv): WorkerSettings {
   const provider = env.HIVEMIND_PROVIDER ?? 'mock';
@@ -103,16 +119,43 @@ export function loadWorkerSettings(env: NodeJS.ProcessEnv): WorkerSettings {
           : env.HIVEMIND_AGY_BIN ?? 'agy';
     const leaseMs = timeout(env.HIVEMIND_DELIVERY_LEASE_MS, 60000, 'HIVEMIND_DELIVERY_LEASE_MS', 5000, 300000);
     const heartbeatMs = timeout(env.HIVEMIND_DELIVERY_HEARTBEAT_MS, Math.min(15000, Math.floor(leaseMs / 3)), 'HIVEMIND_DELIVERY_HEARTBEAT_MS', 1000, 120000);
+    const pollMs = timeout(env.HIVEMIND_DELIVERY_POLL_MS, 2000, 'HIVEMIND_DELIVERY_POLL_MS', 200, 60000);
+    const agyOptions =
+      provider === 'agy'
+        ? (() => {
+            const sandbox = agySandbox(env.HIVEMIND_AGY_SANDBOX);
+            const requireSandbox = boolFlag(env.HIVEMIND_AGY_REQUIRE_SANDBOX, false, 'HIVEMIND_AGY_REQUIRE_SANDBOX');
+            if (requireSandbox && !sandbox) {
+              throw new Error('HIVEMIND_AGY_SANDBOX cannot be false when HIVEMIND_AGY_REQUIRE_SANDBOX is true');
+            }
+            const strictAuthEnv = boolFlag(env.HIVEMIND_AGY_STRICT_AUTH_ENV, false, 'HIVEMIND_AGY_STRICT_AUTH_ENV');
+            if (strictAuthEnv) {
+              assertNoForbiddenAgyBillingEnv(env);
+            }
+            const requireAuthStore = boolFlag(env.HIVEMIND_AGY_REQUIRE_AUTH_STORE, false, 'HIVEMIND_AGY_REQUIRE_AUTH_STORE');
+            const exitOnAuthExpired = boolFlag(env.HIVEMIND_AGY_EXIT_ON_AUTH_EXPIRED, false, 'HIVEMIND_AGY_EXIT_ON_AUTH_EXPIRED');
+            const idleTimeoutMs = optionalTimeout(env.HIVEMIND_AGY_IDLE_TIMEOUT_MS, 'HIVEMIND_AGY_IDLE_TIMEOUT_MS', 1000, 86_400_000);
+            const maxLifetimeMs = optionalTimeout(env.HIVEMIND_AGY_MAX_LIFETIME_MS, 'HIVEMIND_AGY_MAX_LIFETIME_MS', 5000, 86_400_000);
+            return {
+              mode: agyMode(env.HIVEMIND_AGY_MODE),
+              outputFormat: agyOutputFormat(env.HIVEMIND_AGY_OUTPUT_FORMAT),
+              sandbox,
+              requireSandbox,
+              requireAuthStore,
+              strictAuthEnv,
+              exitOnAuthExpired,
+              ...(env.HIVEMIND_AGY_AUTH_HOME?.trim() ? { authHome: resolve(env.HIVEMIND_AGY_AUTH_HOME) } : {}),
+              ...(env.HIVEMIND_AGY_LOCK_FILE?.trim() ? { authLockFile: resolve(env.HIVEMIND_AGY_LOCK_FILE) } : {}),
+              ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+              ...(maxLifetimeMs !== undefined ? { maxLifetimeMs } : {}),
+            };
+          })()
+        : {};
     config.delivery = {
       cliCommand,
       ...(env[`${prefix}_MODEL`] ? { model: env[`${prefix}_MODEL`] } : {}),
-      ...(provider === 'agy'
-        ? {
-            mode: agyMode(env.HIVEMIND_AGY_MODE),
-            outputFormat: agyOutputFormat(env.HIVEMIND_AGY_OUTPUT_FORMAT),
-            sandbox: agySandbox(env.HIVEMIND_AGY_SANDBOX),
-          }
-        : {}),
+      ...agyOptions,
+      pollMs,
       timeoutMs: timeout(env[`${prefix}_TIMEOUT_MS`], 600000, `${prefix}_TIMEOUT_MS`),
       leaseMs,
       heartbeatMs,

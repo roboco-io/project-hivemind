@@ -319,7 +319,7 @@ export HIVEMIND_TEST_COMMAND='["npm","run","check"]'
 HIVEMIND_PROVIDER=agy HIVEMIND_WORKER_ID=worker-agy-1 npm run worker
 ```
 
-AWS Control Plane의 SW 전달 작업(`/api/delivery/*`)을 HTTP/SSM 터널로 pull/claim해 실행하려면 `HIVEMIND_WORKER_MODE=delivery`를 지정한다. 자세한 절차와 보안 경계는 [Antigravity CLI 워커 안내](docs/agy-worker.md)를 따른다.
+AWS Control Plane의 SW 전달 작업(`/api/delivery/*`)을 HTTP/SSM 터널로 pull/claim해 실행하려면 `HIVEMIND_WORKER_MODE=delivery`를 지정한다. AWS 내에서 무인으로 실행하려면 전용 KMS 암호화 EFS와 1회 SSM OOB 로그인(`make aws-agy-login`) 기반 영속 Fargate 워커를 사용한다([ADR-0015](docs/adr/0015-aws-persistent-agy-worker.md)). 자세한 절차와 보안 경계는 [Antigravity CLI 워커 안내](docs/agy-worker.md)를 따른다.
 
 ## 실행·보존 경계
 

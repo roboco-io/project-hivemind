@@ -15,6 +15,7 @@ import { importHistoryIfEmpty } from '../../../packages/core/src/document-reposi
 import { AwsEc2SpotTrainer } from '../../../packages/adapters/src/aws-ec2-spot-trainer.js';
 import { createTrustedHfReleasePublisher } from '../../../packages/adapters/src/compute-hf-publisher.js';
 import { AwsEcsFargateSpotDriver } from '../../../packages/adapters/src/aws-ecs-driver.js';
+import { AwsPersistentAgyWorkerDriver } from '../../../packages/adapters/src/aws-persistent-agy-driver.js';
 import { AwsMultiRegionEcsDriver } from '../../../packages/adapters/src/aws-multi-region-driver.js';
 import { createEcsTaskCredentialsProvider } from '../../../packages/adapters/src/aws-ecs-metadata-creds.js';
 import { createAwsS3ArtifactsPort } from '../../../packages/adapters/src/aws-s3-artifacts.js';
@@ -160,6 +161,27 @@ function createAwsDeliveryOrchestratorFactory(port: number, extraRedactSecrets: 
     workloadClass: process.env.HIVEMIND_DEFAULT_WORKLOAD_CLASS?.trim() || 'c.xlarge-arm',
   };
 
+  const agyWorkerTaskDef = process.env.HIVEMIND_AGY_WORKER_TASK_DEF?.trim();
+  const agyWorkerTaskFamily = process.env.HIVEMIND_AGY_WORKER_TASK_FAMILY?.trim();
+  const agyWorkerSecurityGroups = (process.env.HIVEMIND_AGY_WORKER_SECURITY_GROUPS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const persistentAgyWorker =
+    agyWorkerTaskDef && agyWorkerSecurityGroups.length > 0
+      ? new AwsPersistentAgyWorkerDriver({
+          region,
+          allowedRegions: [region],
+          clusterArn,
+          taskDefinition: agyWorkerTaskDef,
+          ...(agyWorkerTaskFamily ? { taskFamily: agyWorkerTaskFamily } : {}),
+          subnets,
+          securityGroups: agyWorkerSecurityGroups,
+          assignPublicIp,
+          credentials,
+        })
+      : undefined;
+
   console.log(
     JSON.stringify({
       event: 'hivemind.control_plane.aws_orchestrator_enabled',
@@ -168,6 +190,7 @@ function createAwsDeliveryOrchestratorFactory(port: number, extraRedactSecrets: 
       bucket,
       controlApiUrl,
       assignPublicIp,
+      persistentAgyWorkerEnabled: Boolean(persistentAgyWorker),
     }),
   );
 
@@ -176,6 +199,7 @@ function createAwsDeliveryOrchestratorFactory(port: number, extraRedactSecrets: 
       store,
       s3,
       ecs,
+      ...(persistentAgyWorker ? { persistentAgyWorker } : {}),
       ...(notifications ? { notify: (kind: 'auto_merge_refused' | 'auto_merge_conflict', subject: string, message: string) => notifications.sendQuietly(kind, subject, message) } : {}),
       onAutoMergeRefused: async (task, reason) => { await autonomyHooks.onAutoMergeRefused?.(task, reason); },
       spotFeed,

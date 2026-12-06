@@ -29,6 +29,13 @@ export interface DeliveryOrchestratorOptions {
     /** Lifecycle state of an ECS task, or `null` when ECS no longer knows it. */
     describeTask?(taskArn: string, signal?: AbortSignal): Promise<{ lastStatus: string; stopCode: string | null; stoppedReason: string | null; exitCode: number | null } | null>;
   };
+  /** Optional AWS persistent Fargate+EFS Antigravity (`agy`) worker wake driver (ADR-0015). */
+  persistentAgyWorker?: {
+    ensureRunning(
+      taskId: string,
+      signal?: AbortSignal,
+    ): Promise<{ action: 'started' | 'already_running'; taskArn: string }>;
+  };
   /**
    * How long a task may stay `running` after its ECS task stopped before reconcile fails it. A worker reports
    * its hand-off just before it exits, and the verifier is launched right after, so a short gap is normal.
@@ -172,7 +179,7 @@ export class DeliveryOrchestrator {
     const current = await this.options.store.get(taskId);
     if (current.provider === 'agy') {
       throw new DomainError(
-        'agy provider cannot be dispatched to ephemeral ECS Fargate Spot workers; use a self-hosted agy worker to pull/claim this task',
+        'agy provider cannot be dispatched to ephemeral ECS Fargate Spot workers; use the persistent or self-hosted agy worker to pull/claim this task',
         409,
       );
     }
@@ -219,6 +226,20 @@ export class DeliveryOrchestrator {
     );
     await this.options.store.recordActiveEcsTask(started.id, runId, launched.taskArn);
     return { task: started, runId, ecsTaskArn: launched.taskArn, ...(placement ? { placement } : {}) };
+  }
+
+  /**
+   * Wakes the single AWS persistent Fargate+EFS `agy` worker when a queued `agy` delivery task is ready.
+   * Never dispatches `agy` to ephemeral Fargate Spot; returns `null` when only self-hosted workers are used.
+   */
+  async wakePersistentAgyWorker(
+    taskId: string,
+    signal?: AbortSignal,
+  ): Promise<{ action: 'started' | 'already_running'; taskArn: string } | null> {
+    if (!this.options.persistentAgyWorker) return null;
+    const task = await this.options.store.get(taskId);
+    if (task.provider !== 'agy' || task.status !== 'queued') return null;
+    return this.options.persistentAgyWorker.ensureRunning(task.id, signal);
   }
 
   async dispatchVerifier(
@@ -284,8 +305,24 @@ export class DeliveryOrchestrator {
     const updated = await this.options.store.recordVerification(taskId, attestation);
 
     if (updated.status === 'queued') {
-      // Self-hosted agy tasks wait in `queued` for the self-hosted worker to claim the next Ralph loop iteration.
+      // Persistent or self-hosted agy tasks wait in `queued` to claim the next Ralph loop iteration.
       if (updated.provider === 'agy') {
+        const woken = await this.wakePersistentAgyWorker(taskId, signal).catch((error) => {
+          console.error(
+            `Persistent agy worker wake failed on retry for ${taskId}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return null;
+        });
+        if (woken) {
+          console.log(
+            JSON.stringify({
+              event: 'hivemind.delivery.persistent_agy_woken',
+              taskId,
+              action: woken.action,
+              ecsTaskArn: woken.taskArn,
+            }),
+          );
+        }
         return { task: updated };
       }
       // Failed verification within maxIterations -> automatically launch next Ralph loop iteration.

@@ -53,12 +53,18 @@ export interface RunAwsWorkerOptions {
   forbiddenPatchValues?: string[];
 }
 
-/** Refuses a patch that carries a secret the model could see; it would end up in a pull request. */
+const FORBIDDEN_PATCH_CREDENTIAL_PATTERN =
+  /(?:\bya29\.[A-Za-z0-9._-]{10,}|\bAIza[0-9A-Za-z_-]{20,}|\b1\/\/[0-9A-Za-z_-]{16,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)/;
+
+/** Refuses a patch that carries a secret the model could see or a provider OAuth/private-key credential; it would end up in a pull request. */
 export function assertPatchHasNoSecrets(patch: string, secrets: readonly string[]): void {
   for (const secret of secrets) {
     if (secret && secret.length >= 8 && patch.includes(secret)) {
       throw new Error('The worker patch contains a secret value given to the model; it was not uploaded');
     }
+  }
+  if (FORBIDDEN_PATCH_CREDENTIAL_PATTERN.test(patch)) {
+    throw new Error('The worker patch contains a provider credential or private key pattern; it was not uploaded');
   }
 }
 

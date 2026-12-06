@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { homedir } from 'node:os';
+import { mkdir } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DeliveryLease,
@@ -9,12 +11,20 @@ import type {
 } from '../../../packages/contracts/src/delivery.js';
 import type { S3ObjectPort } from '../../../packages/adapters/src/aws-s3-artifacts.js';
 import {
+  assertNoForbiddenAgyBillingEnv,
   invokeAgyCli,
   redactAgyOutput,
   type AgyMode,
   type AgyOutputFormat,
 } from '../../../packages/adapters/src/agy.js';
 import { processEnvironment } from '../../../packages/adapters/src/process.js';
+import {
+  acquireAgyAuthLock,
+  AgyAuthenticationExpiredError,
+  assertIsolatedAgyPaths,
+  collectAgyCredentialSecrets,
+  hardenAgyAuthStore,
+} from './agy-auth-guard.js';
 import {
   buildWorkerPrompt,
   runWorkerPreflight,
@@ -33,6 +43,18 @@ export interface SelfHostedDeliveryWorkerConfig {
   mode?: AgyMode;
   outputFormat?: AgyOutputFormat;
   sandbox?: boolean;
+  /** When true, refuses disabling `--sandbox` (enforced on persistent AWS agy workers). */
+  requireSandbox?: boolean;
+  /** When true, requires an existing non-empty `~/.gemini` OAuth store before running `agy`. */
+  requireAuthStore?: boolean;
+  /** When true, refuses startup/run if forbidden API-key/GCP billing env vars are present. */
+  strictAuthEnv?: boolean;
+  /** Persistent OAuth credential home directory (defaults to `home` / `HOME`). */
+  authHome?: string;
+  /** Exclusive lock file serializing concurrent `agy` runs/OAuth refreshes (defaults to `<authHome>/.hivemind-agy.lock`). */
+  authLockFile?: string;
+  authLockTtlMs?: number;
+  authLockWaitTimeoutMs?: number;
   timeoutMs?: number;
   leaseMs?: number;
   heartbeatMs?: number;
@@ -43,6 +65,24 @@ export interface SelfHostedDeliveryWorkerConfig {
   /** Optional custom executor override (used by tests or non-agy providers). */
   executor?: AwsWorkerExecutor;
   fetchImpl?: typeof fetch;
+}
+
+export interface DeliveryLoopOptions {
+  once?: boolean;
+  pollMs?: number;
+  idleTimeoutMs?: number;
+  maxLifetimeMs?: number;
+  exitOnAuthExpired?: boolean;
+  signal?: AbortSignal;
+  now?: () => number;
+  onLog?: (message: string) => void;
+  onError?: (message: string) => void;
+}
+
+export interface DeliveryLoopResult {
+  stopReason: 'once' | 'idle_timeout' | 'max_lifetime' | 'auth_expired' | 'aborted';
+  processedCount: number;
+  failedCount: number;
 }
 
 interface SelfHostedWorkerSpec extends WorkerPromptSpec {
@@ -168,9 +208,21 @@ export async function runDeliveryOnce(
   if (!['http:', 'https:'].includes(baseUrl.protocol)) {
     throw new Error('API URL must use HTTP or HTTPS');
   }
+  const authHome = config.authHome ?? config.home ?? process.env.HOME ?? homedir();
+  const effectiveWorkRoot = config.workRoot ?? tmpdir();
+  if (config.provider === 'agy') {
+    if (config.requireSandbox && config.sandbox === false) {
+      throw new Error('Persistent agy worker requires --sandbox to stay enabled');
+    }
+    if (config.strictAuthEnv) {
+      assertNoForbiddenAgyBillingEnv(process.env);
+    }
+    await assertIsolatedAgyPaths(authHome, effectiveWorkRoot);
+  }
   const controller = new AbortController();
   const workSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-  const redact = (value: string) => redactAgyOutput(value, [config.workerToken]);
+  const runtimeSecrets = new Set<string>([config.workerToken]);
+  const redact = (value: string) => redactAgyOutput(value, [...runtimeSecrets]);
 
   const postJson = async <T>(
     path: string,
@@ -275,74 +327,112 @@ export async function runDeliveryOnce(
       });
 
     let reportedConversationId: string | undefined;
+    const forbiddenPatchValues: string[] = [config.workerToken];
+    const addForbiddenSecrets = (values: readonly string[]) => {
+      for (const secret of values) {
+        if (secret && secret.length >= 8) {
+          runtimeSecrets.add(secret);
+          if (!forbiddenPatchValues.includes(secret)) forbiddenPatchValues.push(secret);
+        }
+      }
+    };
 
     const executor: AwsWorkerExecutor = config.executor ?? {
       async run(ctx) {
         if (config.provider !== 'agy') {
           throw new Error(`Self-hosted delivery default executor supports agy; configure a custom executor for ${config.provider}`);
         }
-        const home = config.home ?? process.env.HOME ?? homedir();
+        const home = authHome;
         const cliBin = config.cliCommand ?? 'agy';
-        const preflightEnv = processEnvironment(home, 'agy');
-        const preflight: Omit<DeliveryPreflightReport, 'checkedAt'> = await runWorkerPreflight({
-          runId: ctx.runId,
-          provider: 'agy',
-          cliBin,
-          workspacePath: ctx.workspacePath,
-          authReady: true,
-          executionPolicy: spec.executionPolicy,
-          env: preflightEnv,
-          signal: ctx.signal,
-        });
-        await postJson(`${taskPath}/preflight`, preflight, ctx.signal);
-        if (!preflight.ok) {
-          throw new Error(`Worker preflight failed: ${preflight.reason ?? 'unknown preflight failure'}`);
-        }
-
-        const prompt = buildWorkerPrompt(spec, Boolean(ctx.restoredCheckpointPatch));
+        const lockFile =
+          config.authLockFile ??
+          (config.authHome
+            ? join(config.authHome, '.hivemind-agy.lock')
+            : join(tmpdir(), `hivemind-agy-${createHash('sha256').update(resolve(home)).digest('hex').slice(0, 16)}.lock`));
         const configuredTimeout = spec.executionPolicy?.maxIterationDurationMs ?? config.timeoutMs ?? 600_000;
-        const invoked = await invokeAgyCli({
-          agyCommand: cliBin,
-          cwd: ctx.workspacePath,
-          prompt,
+        const lock = await acquireAgyAuthLock(lockFile, {
+          workerId: config.workerId,
+          ttlMs: config.authLockTtlMs ?? Math.max(configuredTimeout + 120_000, 180_000),
+          waitTimeoutMs: config.authLockWaitTimeoutMs ?? 30_000,
           signal: ctx.signal,
-          timeoutMs: configuredTimeout,
-          model: config.model,
-          mode: config.mode,
-          outputFormat: config.outputFormat,
-          sandbox: config.sandbox,
-          conversationId: spec.priorConversationId ?? undefined,
-          home,
-          redactSecrets: [config.workerToken],
         });
 
-        const usageReport: Omit<DeliveryModelUsage, 'recordedAt' | 'provider'> = {
-          runId: ctx.runId,
-          iteration: ctx.iteration,
-          outcome: usageOutcome(invoked.evidence.status),
-          inputTokens: invoked.evidence.usage?.inputTokens ?? null,
-          cachedInputTokens: invoked.evidence.usage?.cachedInputTokens ?? null,
-          cacheWriteInputTokens: invoked.cacheWriteInputTokens,
-          outputTokens: invoked.evidence.usage?.outputTokens ?? null,
-          reasoningOutputTokens: invoked.reasoningOutputTokens,
-          source: invoked.evidence.usage ? 'agy_json' : 'unavailable',
-          durationMs: Math.max(0, Math.round(invoked.durationMs)),
-        };
-        await postJson(`${taskPath}/model-usage`, usageReport, ctx.signal).catch(() => undefined);
+        try {
+          await hardenAgyAuthStore(home, { requireAuthStore: config.requireAuthStore });
+          addForbiddenSecrets(await collectAgyCredentialSecrets(home));
 
-        if (invoked.evidence.status !== 'passed') {
-          const detail = redact(invoked.summary || invoked.evidence.stderr || `agy ${invoked.evidence.status}`).slice(0, 1800);
-          throw new Error(`agy CLI failed (${invoked.evidence.status}, exit ${invoked.evidence.exitCode ?? 'null'}): ${detail}`);
+          const preflightEnv = processEnvironment(home, 'agy');
+          const preflight: Omit<DeliveryPreflightReport, 'checkedAt'> = await runWorkerPreflight({
+            runId: ctx.runId,
+            provider: 'agy',
+            cliBin,
+            workspacePath: ctx.workspacePath,
+            authReady: true,
+            executionPolicy: spec.executionPolicy,
+            env: preflightEnv,
+            signal: ctx.signal,
+          });
+          await postJson(`${taskPath}/preflight`, preflight, ctx.signal);
+          if (!preflight.ok) {
+            throw new Error(`Worker preflight failed: ${preflight.reason ?? 'unknown preflight failure'}`);
+          }
+
+          const prompt = buildWorkerPrompt(spec, Boolean(ctx.restoredCheckpointPatch));
+          const invoked = await invokeAgyCli({
+            agyCommand: cliBin,
+            cwd: ctx.workspacePath,
+            prompt,
+            signal: ctx.signal,
+            timeoutMs: configuredTimeout,
+            model: config.model,
+            mode: config.mode,
+            outputFormat: config.outputFormat,
+            sandbox: config.requireSandbox ? true : config.sandbox,
+            conversationId: spec.priorConversationId ?? undefined,
+            home,
+            redactSecrets: [...runtimeSecrets],
+          });
+
+          // Re-scan ~/.gemini after execution so any freshly rotated OAuth token is also blocked from patches.
+          addForbiddenSecrets(await collectAgyCredentialSecrets(home));
+
+          const usageReport: Omit<DeliveryModelUsage, 'recordedAt' | 'provider'> = {
+            runId: ctx.runId,
+            iteration: ctx.iteration,
+            outcome: usageOutcome(invoked.evidence.status),
+            inputTokens: invoked.evidence.usage?.inputTokens ?? null,
+            cachedInputTokens: invoked.evidence.usage?.cachedInputTokens ?? null,
+            cacheWriteInputTokens: invoked.cacheWriteInputTokens,
+            outputTokens: invoked.evidence.usage?.outputTokens ?? null,
+            reasoningOutputTokens: invoked.reasoningOutputTokens,
+            source: invoked.evidence.usage ? 'agy_json' : 'unavailable',
+            durationMs: Math.max(0, Math.round(invoked.durationMs)),
+          };
+          await postJson(`${taskPath}/model-usage`, usageReport, ctx.signal).catch(() => undefined);
+
+          if (invoked.evidence.status !== 'passed') {
+            const detail = redact(invoked.summary || invoked.evidence.stderr || `agy ${invoked.evidence.status}`).slice(0, 1800);
+            const message = `agy CLI failed (${invoked.evidence.status}, exit ${invoked.evidence.exitCode ?? 'null'}): ${detail}`;
+            if (invoked.authError) {
+              throw new AgyAuthenticationExpiredError(message);
+            }
+            throw new Error(message);
+          }
+          if (invoked.conversationId) {
+            reportedConversationId = invoked.conversationId;
+          }
+          return {
+            summary: redact(invoked.summary || `agy iteration ${ctx.iteration} completed.`).slice(0, 4000),
+          };
+        } finally {
+          await lock.release().catch(() => undefined);
         }
-        if (invoked.conversationId) {
-          reportedConversationId = invoked.conversationId;
-        }
-        return {
-          summary: redact(invoked.summary || `agy iteration ${ctx.iteration} completed.`).slice(0, 4000),
-        };
       },
     };
 
+    if (config.workRoot) {
+      await mkdir(config.workRoot, { recursive: true, mode: 0o700 });
+    }
     const outcome = await runAwsWorkerOnce({
       taskId,
       runId,
@@ -355,7 +445,7 @@ export async function runDeliveryOnce(
       s3,
       abortSignal: workSignal,
       workRoot: config.workRoot,
-      forbiddenPatchValues: [config.workerToken],
+      forbiddenPatchValues,
       control: {
         async reportSpotInterrupted() {
           // Self-hosted workers do not receive Fargate Spot SIGTERM signals.
@@ -396,5 +486,107 @@ export async function runDeliveryOnce(
   } finally {
     heartbeatStop.abort();
     await heartbeats;
+  }
+}
+
+/**
+ * Polling loop for a self-hosted or AWS persistent Fargate `agy` delivery worker.
+ * Enforces idle auto-stop (`idleTimeoutMs`), hard maximum lifetime (`maxLifetimeMs`), and optional
+ * fail-fast shutdown on OAuth expiration (`exitOnAuthExpired`) so Fargate compute drops to $0/hr
+ * whenever no work is queued or operator SSM re-login is needed.
+ */
+export async function runDeliveryLoop(
+  config: SelfHostedDeliveryWorkerConfig,
+  options: DeliveryLoopOptions = {},
+): Promise<DeliveryLoopResult> {
+  const now = options.now ?? Date.now;
+  const pollMs = options.pollMs ?? 2_000;
+  const startedAt = now();
+  let lastActiveAt = startedAt;
+  let processedCount = 0;
+  let failedCount = 0;
+
+  const lifetimeController = new AbortController();
+  const loopSignal = options.signal
+    ? AbortSignal.any([options.signal, lifetimeController.signal])
+    : lifetimeController.signal;
+  const maxLifetimeTimer =
+    options.maxLifetimeMs !== undefined
+      ? setTimeout(() => {
+          lifetimeController.abort(new Error('Persistent delivery worker reached maxLifetimeMs'));
+        }, options.maxLifetimeMs)
+      : undefined;
+
+  try {
+    while (!loopSignal.aborted) {
+      if (options.maxLifetimeMs !== undefined && now() - startedAt >= options.maxLifetimeMs) {
+        options.onLog?.('Persistent delivery worker reached max lifetime; exiting cleanly.');
+        return { stopReason: 'max_lifetime', processedCount, failedCount };
+      }
+
+      try {
+        const processed = await runDeliveryOnce(config, loopSignal);
+        if (processed) {
+          processedCount += 1;
+          lastActiveAt = now();
+          options.onLog?.(`${config.provider} delivery patch submitted to control plane.`);
+        } else {
+          options.onLog?.('No approved delivery task available.');
+        }
+      } catch (error) {
+        if (lifetimeController.signal.aborted && !options.signal?.aborted) {
+          return { stopReason: 'max_lifetime', processedCount, failedCount };
+        }
+        if (options.signal?.aborted) {
+          return { stopReason: 'aborted', processedCount, failedCount };
+        }
+        failedCount += 1;
+        lastActiveAt = now();
+        const message = redactAgyOutput(
+          error instanceof Error ? error.message : 'Delivery worker execution failed.',
+          [config.workerToken],
+        );
+        options.onError?.(message);
+        if (options.exitOnAuthExpired && error instanceof AgyAuthenticationExpiredError) {
+          options.onError?.(
+            'Authentication expired; stopping persistent worker immediately to avoid idle billing until SSM OOB re-login.',
+          );
+          return { stopReason: 'auth_expired', processedCount, failedCount };
+        }
+        if (options.once) throw error;
+      }
+
+      if (options.once) {
+        return { stopReason: 'once', processedCount, failedCount };
+      }
+      if (lifetimeController.signal.aborted && !options.signal?.aborted) {
+        return { stopReason: 'max_lifetime', processedCount, failedCount };
+      }
+      if (options.signal?.aborted) {
+        return { stopReason: 'aborted', processedCount, failedCount };
+      }
+      if (options.idleTimeoutMs !== undefined && now() - lastActiveAt >= options.idleTimeoutMs) {
+        options.onLog?.(
+          `No queued ${config.provider} delivery tasks for ${options.idleTimeoutMs}ms; exiting cleanly to stop idle compute.`,
+        );
+        return { stopReason: 'idle_timeout', processedCount, failedCount };
+      }
+
+      const remainingLifetime =
+        options.maxLifetimeMs !== undefined ? Math.max(0, options.maxLifetimeMs - (now() - startedAt)) : pollMs;
+      const remainingIdle =
+        options.idleTimeoutMs !== undefined ? Math.max(0, options.idleTimeoutMs - (now() - lastActiveAt)) : pollMs;
+      const waitMs = Math.min(pollMs, remainingLifetime, remainingIdle);
+      if (waitMs > 0) {
+        await delay(waitMs, undefined, { signal: loopSignal }).catch(() => undefined);
+      }
+    }
+
+    if (lifetimeController.signal.aborted && !options.signal?.aborted) {
+      return { stopReason: 'max_lifetime', processedCount, failedCount };
+    }
+    return { stopReason: 'aborted', processedCount, failedCount };
+  } finally {
+    if (maxLifetimeTimer) clearTimeout(maxLifetimeTimer);
   }
 }

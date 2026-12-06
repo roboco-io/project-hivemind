@@ -505,3 +505,172 @@ test('workers reach the Control Plane by a Cloud Map name that follows task repl
     ]),
   });
 });
+
+test('synthesizes persistent agy Fargate worker with dedicated KMS EFS, zero public ingress, 3-way secret separation, SSM login role, and 5-minute TTL guard', async () => {
+  const { createRequire } = await import('node:module');
+  const { join } = await import('node:path');
+  const { bundleLambda } = await import('../lib/bundle-lambda.ts');
+
+  const template = synth();
+
+  // 1. Dedicated KMS-encrypted EFS + mode 0700 /agy-auth Access Point (separate from Control Plane SQLite EFS).
+  template.resourceCountIs('AWS::EFS::FileSystem', 2);
+  template.hasResourceProperties('AWS::EFS::AccessPoint', {
+    PosixUser: { Uid: '1000', Gid: '1000' },
+    RootDirectory: { Path: '/agy-auth', CreationInfo: { OwnerUid: '1000', OwnerGid: '1000', Permissions: '0700' } },
+  });
+
+  // 2. Persistent agy TaskDefinition mounts KMS EFS with transit encryption + IAM auth, init process for SSM Exec,
+  //    and enforces sandbox, strict auth env, idle timeout, and max lifetime without any API-key/ADC/model-secret env vars.
+  template.hasResourceProperties('AWS::ECS::TaskDefinition', {
+    Family: 'hivemind-dev-agy-worker',
+    RuntimePlatform: { CpuArchitecture: 'ARM64', OperatingSystemFamily: 'LINUX' },
+    Volumes: [
+      Match.objectLike({
+        Name: 'agy-auth-data',
+        EFSVolumeConfiguration: Match.objectLike({
+          TransitEncryption: 'ENABLED',
+          AuthorizationConfig: Match.objectLike({ IAM: 'ENABLED' }),
+        }),
+      }),
+    ],
+    ContainerDefinitions: Match.arrayWith([
+      Match.objectLike({
+        Name: 'agy-worker',
+        LinuxParameters: { InitProcessEnabled: true },
+        MountPoints: [{ ContainerPath: '/agy-home', SourceVolume: 'agy-auth-data', ReadOnly: false }],
+        Environment: Match.arrayWith([
+          { Name: 'HOME', Value: '/agy-home' },
+          { Name: 'HIVEMIND_PROVIDER', Value: 'agy' },
+          { Name: 'HIVEMIND_WORKER_MODE', Value: 'delivery' },
+          { Name: 'HIVEMIND_AGY_SANDBOX', Value: 'true' },
+          { Name: 'HIVEMIND_AGY_REQUIRE_SANDBOX', Value: 'true' },
+          { Name: 'HIVEMIND_AGY_STRICT_AUTH_ENV', Value: 'true' },
+          { Name: 'HIVEMIND_AGY_REQUIRE_AUTH_STORE', Value: 'true' },
+          { Name: 'HIVEMIND_AGY_EXIT_ON_AUTH_EXPIRED', Value: 'true' },
+          { Name: 'HIVEMIND_AGY_IDLE_TIMEOUT_MS', Value: '900000' },
+          { Name: 'HIVEMIND_AGY_MAX_LIFETIME_MS', Value: '7200000' },
+        ]),
+        Secrets: [Match.objectLike({ Name: 'HIVEMIND_WORKER_TOKEN' })],
+      }),
+    ]),
+  });
+
+  const taskDefs = template.findResources('AWS::ECS::TaskDefinition') as Record<
+    string,
+    { Properties: { Family?: string; ContainerDefinitions?: unknown } }
+  >;
+  const agyTaskDefJson = JSON.stringify(
+    Object.values(taskDefs).find((d) => d.Properties.Family === 'hivemind-dev-agy-worker'),
+  );
+  for (const forbidden of [
+    'GEMINI_API_KEY',
+    'AGY_ADC_AUTH',
+    'GOOGLE_API_KEY',
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'GOOGLE_GENAI_USE_VERTEXAI',
+    'HIVEMIND_MODEL_AUTH_SECRET_ARN',
+    'OperatorTokenSecret',
+    'AgentTokenSecret',
+    'GithubDraftPrSecret',
+    'HfReleaseTokenSecret',
+  ]) {
+    assert.ok(!agyTaskDefJson.includes(forbidden), `AgyWorkerTaskDef must not include ${forbidden}`);
+  }
+
+  // 3. Dedicated AgyWorkerSecurityGroup has zero inbound rules; zero public CIDR ingress anywhere in VPC.
+  template.hasResourceProperties('AWS::EC2::SecurityGroup', {
+    GroupDescription: Match.stringLikeRegexp('persistent agy worker SG \\(zero inbound'),
+    SecurityGroupIngress: Match.absent(),
+  });
+  for (const rule of Object.values(template.findResources('AWS::EC2::SecurityGroupIngress')) as {
+    Properties?: { CidrIp?: string };
+  }[]) {
+    assert.equal(rule.Properties?.CidrIp, undefined);
+  }
+
+  // 4. Strict 3-way IAM secret separation on AgyWorkerTaskRole & AgyWorkerExecutionRole.
+  const policies = Object.values(template.findResources('AWS::IAM::Policy')) as {
+    Properties: { Roles?: unknown; PolicyDocument: unknown };
+  }[];
+  const policyDocOf = (marker: string) =>
+    policies
+      .filter((p) => JSON.stringify(p.Properties.Roles ?? []).includes(marker))
+      .map((p) => JSON.stringify(p.Properties.PolicyDocument))
+      .join('');
+
+  const agyTaskDoc = policyDocOf('AgyWorkerTaskRole');
+  const agyExecDoc = policyDocOf('AgyWorkerExecutionRole');
+  const agyLoginDoc = policyDocOf('AgySsmLoginRole');
+  const agyTtlDoc = policyDocOf('AgyWorkerTtlGuardRole');
+  const cpDoc = policyDocOf('ControlPlaneTaskRole');
+
+  // AgyWorkerTaskRole: dedicated agy EFS mount/write + SSM Exec channels ONLY; ZERO Secrets Manager, S3, DSQL, EC2, ECS, or ControlPlaneData EFS.
+  assert.match(agyTaskDoc, /AgyWorkerAuthData/);
+  assert.match(agyTaskDoc, /elasticfilesystem:ClientMount/);
+  assert.match(agyTaskDoc, /ssmmessages:OpenDataChannel/);
+  assert.doesNotMatch(agyTaskDoc, /ControlPlaneData/);
+  assert.doesNotMatch(agyTaskDoc, /secretsmanager:/);
+  assert.doesNotMatch(agyTaskDoc, /ModelSubscriptionAuthSecret/);
+  assert.doesNotMatch(agyTaskDoc, /GithubDraftPrSecret/);
+  assert.doesNotMatch(agyTaskDoc, /HfReleaseTokenSecret/);
+  assert.doesNotMatch(agyTaskDoc, /OperatorTokenSecret/);
+  assert.doesNotMatch(agyTaskDoc, /AgentTokenSecret/);
+  assert.doesNotMatch(agyTaskDoc, /s3:|dsql:|ec2:|ecs:/);
+
+  // AgyWorkerExecutionRole: reads ONLY WorkerTokenSecret.
+  assert.match(agyExecDoc, /WorkerTokenSecret/);
+  assert.doesNotMatch(agyExecDoc, /OperatorTokenSecret|AgentTokenSecret|ModelSubscriptionAuthSecret|GithubDraftPrSecret|HfReleaseTokenSecret/);
+
+  // Control Plane can list hub tasks & pass agy worker roles and receives task def + SG env vars.
+  assert.match(cpDoc, /ecs:ListTasks/);
+  assert.match(cpDoc, /AgyWorkerTaskRole/);
+  assert.match(cpDoc, /AgyWorkerExecutionRole/);
+  const cpTaskDefJson = JSON.stringify(
+    Object.values(taskDefs).find((d) => d.Properties.Family === 'hivemind-dev-control-plane'),
+  );
+  assert.match(cpTaskDefJson, /HIVEMIND_AGY_WORKER_TASK_DEF/);
+  assert.match(cpTaskDefJson, /HIVEMIND_AGY_WORKER_SECURITY_GROUPS/);
+
+  // 5. AgySsmLoginRole: scoped to AgyWorkerTaskDef RunTask + ExecuteCommand/StopTask/StartSession; zero Secrets Manager or Control Plane service access.
+  assert.match(agyLoginDoc, /ecs:RunTask/);
+  assert.match(agyLoginDoc, /ecs:ExecuteCommand/);
+  assert.match(agyLoginDoc, /ssm:StartSession/);
+  assert.match(agyLoginDoc, /AgyWorkerTaskDef/);
+  assert.doesNotMatch(agyLoginDoc, /secretsmanager:|s3:|dsql:|UpdateService|ControlPlaneTaskDef/);
+
+  // 6. Bundled 5-minute EventBridge AgyWorkerTtlGuardFn Lambda with minimal ECS-only IAM.
+  const bundleDir = bundleLambda('agy-worker-ttl-guard.ts');
+  const bundle = createRequire(import.meta.url)(join(bundleDir, 'index.js')) as { handler?: unknown };
+  assert.equal(typeof bundle.handler, 'function');
+  template.hasResourceProperties('AWS::Lambda::Function', {
+    FunctionName: 'hivemind-dev-agy-ttl-guard',
+    Runtime: 'nodejs22.x',
+  });
+  template.hasResourceProperties('AWS::Events::Rule', {
+    Name: 'hivemind-dev-agy-ttl-guard-5m',
+    ScheduleExpression: 'rate(5 minutes)',
+  });
+  assert.match(agyTtlDoc, /ecs:ListTasks/);
+  assert.match(agyTtlDoc, /ecs:StopTask/);
+  assert.doesNotMatch(agyTtlDoc, /secretsmanager:|s3:|ec2:|dsql:|ecs:RunTask/);
+
+  // 7. Supports X86_64 architecture & validates invalid architecture / timeout bounds.
+  const x86 = synth({ agyWorkerArchitecture: 'X86_64', agyWorkerIdleTimeoutMs: 600_000, agyWorkerMaxLifetimeMs: 3_600_000 });
+  x86.hasResourceProperties('AWS::ECS::TaskDefinition', {
+    Family: 'hivemind-dev-agy-worker',
+    RuntimePlatform: { CpuArchitecture: 'X86_64', OperatingSystemFamily: 'LINUX' },
+  });
+  assert.throws(() => synth({ agyWorkerArchitecture: 'MIPS' as never }), /agyWorkerArchitecture/);
+  assert.throws(() => synth({ agyWorkerIdleTimeoutMs: 1000 }), /agyWorkerIdleTimeoutMs/);
+  assert.throws(() => synth({ agyWorkerMaxLifetimeMs: 1000 }), /agyWorkerMaxLifetimeMs/);
+
+  // Stack outputs required by scripts/aws-agy-ssm-login.ts are exported.
+  template.hasOutput('AgyWorkerTaskDefArn', {});
+  template.hasOutput('AgyWorkerTaskFamily', {});
+  template.hasOutput('AgyWorkerSecurityGroupId', {});
+  template.hasOutput('AgyWorkerAuthFileSystemId', {});
+  template.hasOutput('AgyWorkerAuthAccessPointId', {});
+  template.hasOutput('AgySsmLoginRoleArn', {});
+  template.hasOutput('AgyWorkerTtlGuardFunctionName', {});
+});

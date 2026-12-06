@@ -1,0 +1,71 @@
+FROM node:24-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci --ignore-scripts
+COPY packages ./packages
+COPY apps ./apps
+COPY cloudflare/backend/src ./cloudflare/backend/src
+RUN npm run build
+
+FROM node:24-slim
+WORKDIR /app
+# Persistent AWS Antigravity (agy) Delivery Worker image (ADR-0015).
+# - Supports linux/arm64 and linux/amd64 via Buildx TARGETARCH.
+# - Mounts KMS-encrypted EFS Access Point (/agy-auth, mode 0700, uid/gid 1000:1000) at /agy-home.
+# - Uses 1-time AWS SSM (ECS Exec) OOB login (`agy acp --login`); NEVER reads Secrets Manager model auth,
+#   operator tokens, GitHub push tokens, HF release tokens, or API-key/ADC billing variables.
+ARG TARGETARCH
+ARG AGY_BINARY_URL=""
+ARG AGY_BINARY_SHA256=""
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git ca-certificates ripgrep curl tar gzip \
+  && rm -rf /var/lib/apt/lists/*
+
+# Install official Linux `agy` binary pinned by operator-supplied URL + mandatory SHA-256 checksum.
+# Supports either a raw executable binary or a .tar.gz archive containing `agy`.
+RUN set -eu; \
+  if [ -z "${AGY_BINARY_URL}" ] || [ -z "${AGY_BINARY_SHA256}" ]; then \
+    echo "ERROR: AGY_BINARY_URL and AGY_BINARY_SHA256 build args are required for official Linux (${TARGETARCH}) agy installation." >&2; \
+    exit 1; \
+  fi; \
+  tmp="$(mktemp -d)"; \
+  curl -fsSL --proto '=https' --tlsv1.2 "${AGY_BINARY_URL}" -o "${tmp}/agy-dist"; \
+  printf '%s  %s\n' "${AGY_BINARY_SHA256}" "${tmp}/agy-dist" | sha256sum -c -; \
+  case "${AGY_BINARY_URL}" in \
+    *.tar.gz|*.tgz) \
+      tar -xzf "${tmp}/agy-dist" -C "${tmp}"; \
+      bin="$(find "${tmp}" -type f -name agy | head -n 1)"; \
+      test -n "${bin}"; \
+      install -m 0755 "${bin}" /usr/local/bin/agy ;; \
+    *) \
+      install -m 0755 "${tmp}/agy-dist" /usr/local/bin/agy ;; \
+  esac; \
+  rm -rf "${tmp}"; \
+  /usr/local/bin/agy --version
+
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts
+COPY --from=build /app/dist ./dist
+
+# Non-root node user (uid=1000, gid=1000) matches the dedicated KMS EFS Access Point /agy-auth (0700).
+RUN mkdir -p /agy-home /app/.work /tmp/hivemind \
+  && chown -R node:node /agy-home /app /tmp/hivemind \
+  && chmod 0700 /agy-home /app/.work
+
+USER node
+ENV HOME="/agy-home"
+ENV PATH="/usr/local/bin:/app/node_modules/.bin:${PATH}"
+ENV HIVEMIND_PROVIDER="agy"
+ENV HIVEMIND_WORKER_MODE="delivery"
+ENV HIVEMIND_AGY_BIN="/usr/local/bin/agy"
+ENV HIVEMIND_AGY_AUTH_HOME="/agy-home"
+ENV HIVEMIND_AGY_LOCK_FILE="/agy-home/.hivemind-agy.lock"
+ENV HIVEMIND_AGY_SANDBOX="true"
+ENV HIVEMIND_AGY_REQUIRE_SANDBOX="true"
+ENV HIVEMIND_AGY_STRICT_AUTH_ENV="true"
+ENV HIVEMIND_AGY_REQUIRE_AUTH_STORE="true"
+ENV HIVEMIND_AGY_EXIT_ON_AUTH_EXPIRED="true"
+ENV HIVEMIND_WORK_ROOT="/app/.work"
+STOPSIGNAL SIGTERM
+CMD ["node", "dist/apps/worker/src/main.js"]

@@ -74,6 +74,16 @@ export interface AwsRuntimeConfig {
   ephemeralStorageGiB?: number;
   allowOnDemandFallback?: boolean;
   controlPlaneDesiredCount?: number;
+  /** Persistent Antigravity (agy) Fargate worker vCPU units (ADR-0015). Default: 2048. */
+  agyWorkerCpu?: number;
+  /** Persistent Antigravity (agy) Fargate worker memory MiB (ADR-0015). Default: 4096. */
+  agyWorkerMemoryMiB?: number;
+  /** Persistent Antigravity (agy) Fargate CPU architecture ('ARM64' | 'X86_64'). Default: 'ARM64'. */
+  agyWorkerArchitecture?: 'ARM64' | 'X86_64';
+  /** Idle auto-stop timeout (ms) for the persistent agy worker before exiting to $0/hr. Default: 900000 (15m). */
+  agyWorkerIdleTimeoutMs?: number;
+  /** Hard maximum lifetime (ms) enforced both in-process and by the 5-minute TTL Guard Lambda. Default: 7200000 (2h). */
+  agyWorkerMaxLifetimeMs?: number;
 }
 
 export class AwsRuntimeStack extends Stack {
@@ -81,6 +91,10 @@ export class AwsRuntimeStack extends Stack {
   readonly cluster: ecs.Cluster;
   readonly controlPlaneRole: iam.Role;
   readonly aiWorkerRole: iam.Role;
+  readonly agyWorkerRole: iam.Role;
+  readonly agySsmLoginRole: iam.Role;
+  readonly agyWorkerAuthFs: efs.FileSystem;
+  readonly agyWorkerAuthAccessPoint: efs.AccessPoint;
   readonly verifierRole: iam.Role;
   readonly trainingInstanceRole: iam.Role;
   readonly trainingInstanceProfile: iam.CfnInstanceProfile;
@@ -94,6 +108,7 @@ export class AwsRuntimeStack extends Stack {
   readonly hfReleaseTokenSecret: secretsmanager.Secret;
   readonly collabDsqlCluster: dsql.CfnCluster;
   readonly modelFactoryTtlGuardFn: lambda.Function;
+  readonly agyWorkerTtlGuardFn: lambda.Function;
 
   constructor(
     scope: Construct,
@@ -124,6 +139,20 @@ export class AwsRuntimeStack extends Stack {
     const workerMemoryMiB = cfg.workerMemoryMiB ?? 8192;
     const verifierCpu = cfg.verifierCpu ?? 4096;
     const verifierMemoryMiB = cfg.verifierMemoryMiB ?? 8192;
+    const agyWorkerCpu = cfg.agyWorkerCpu ?? 2048;
+    const agyWorkerMemoryMiB = cfg.agyWorkerMemoryMiB ?? 4096;
+    const agyWorkerArch = cfg.agyWorkerArchitecture ?? 'ARM64';
+    const agyWorkerIdleTimeoutMs = cfg.agyWorkerIdleTimeoutMs ?? 900_000;
+    const agyWorkerMaxLifetimeMs = cfg.agyWorkerMaxLifetimeMs ?? 7_200_000;
+    if (agyWorkerArch !== 'ARM64' && agyWorkerArch !== 'X86_64') {
+      throw new Error('agyWorkerArchitecture must be ARM64 or X86_64');
+    }
+    if (!Number.isSafeInteger(agyWorkerIdleTimeoutMs) || agyWorkerIdleTimeoutMs < 60_000 || agyWorkerIdleTimeoutMs > 86_400_000) {
+      throw new Error('agyWorkerIdleTimeoutMs must be within 60000..86400000');
+    }
+    if (!Number.isSafeInteger(agyWorkerMaxLifetimeMs) || agyWorkerMaxLifetimeMs < 300_000 || agyWorkerMaxLifetimeMs > 86_400_000) {
+      throw new Error('agyWorkerMaxLifetimeMs must be within 300000..86400000');
+    }
     const ephemeralStorageGiB = cfg.ephemeralStorageGiB ?? 50;
     if (ephemeralStorageGiB < 21 || ephemeralStorageGiB > 200) {
       throw new Error('Fargate ephemeralStorageGiB must be within 21..200');
@@ -186,6 +215,28 @@ export class AwsRuntimeStack extends Stack {
       createAcl: { ownerUid: '1000', ownerGid: '1000', permissions: '0750' },
     });
 
+    // Dedicated KMS-encrypted EFS for persistent Antigravity (agy) OAuth state (ADR-0015).
+    // Physically isolated from Control Plane SQLite EFS so agy workers can NEVER mount SQLite data.
+    const agyEfsSg = new ec2.SecurityGroup(this, 'AgyEfsSecurityGroup', {
+      vpc,
+      description: `HIVEMIND ${prefix} EFS agy OAuth store SG (persistent agy worker only)`,
+      allowAllOutbound: false,
+    });
+    this.agyWorkerAuthFs = new efs.FileSystem(this, 'AgyWorkerAuthData', {
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
+      securityGroup: agyEfsSg,
+      encrypted: true,
+      kmsKey: artifactKey,
+      lifecyclePolicy: efs.LifecyclePolicy.AFTER_30_DAYS,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+    this.agyWorkerAuthAccessPoint = this.agyWorkerAuthFs.addAccessPoint('AgyWorkerAuthAccessPoint', {
+      path: '/agy-auth',
+      posixUser: { uid: '1000', gid: '1000' },
+      createAcl: { ownerUid: '1000', ownerGid: '1000', permissions: '0700' },
+    });
+
     const controlPlaneRepo = new ecr.Repository(this, 'ControlPlaneRepo', {
       repositoryName: `${prefix}-control-plane`,
       imageScanOnPush: true,
@@ -193,6 +244,11 @@ export class AwsRuntimeStack extends Stack {
     });
     const workerRepo = new ecr.Repository(this, 'WorkerRepo', {
       repositoryName: `${prefix}-worker`,
+      imageScanOnPush: true,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+    const agyWorkerRepo = new ecr.Repository(this, 'AgyWorkerRepo', {
+      repositoryName: `${prefix}-agy-worker`,
       imageScanOnPush: true,
       removalPolicy: RemovalPolicy.RETAIN,
     });
@@ -302,6 +358,15 @@ export class AwsRuntimeStack extends Stack {
     });
     this.workerTokenSecret.grantRead(workerExecRole);
 
+    // Persistent agy execution role reads ONLY WorkerTokenSecret (never OperatorToken, AgentToken, or ModelAuth).
+    const agyWorkerExecRole = new iam.Role(this, 'AgyWorkerExecutionRole', {
+      assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+      managedPolicies: [
+        iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AmazonECSTaskExecutionRolePolicy'),
+      ],
+    });
+    this.workerTokenSecret.grantRead(agyWorkerExecRole);
+
     // 1. Control Plane Role: uploads pinned bundles/acceptance tests, dispatches ECS tasks, publishes Draft PRs,
     // and supports AWS SSM port forwarding (ECS Exec). Explicitly NEVER granted access to modelAuthSecret.
     this.controlPlaneRole = new iam.Role(this, 'ControlPlaneTaskRole', {
@@ -369,6 +434,17 @@ export class AwsRuntimeStack extends Stack {
     );
     this.controlPlaneRole.addToPolicy(
       new iam.PolicyStatement({
+        actions: ['ecs:ListTasks'],
+        resources: ['*'],
+        conditions: {
+          ArnEquals: {
+            'ecs:cluster': [this.cluster.clusterArn],
+          },
+        },
+      }),
+    );
+    this.controlPlaneRole.addToPolicy(
+      new iam.PolicyStatement({
         actions: ['ecs:TagResource'],
         resources: [
           `arn:aws:ecs:${cfg.region}:${cfg.accountId}:task/${prefix}-cluster/*`,
@@ -412,6 +488,31 @@ export class AwsRuntimeStack extends Stack {
     this.artifactsBucket.grantReadWrite(this.aiWorkerRole, 'sessions/*');
     this.artifactsBucket.grantPut(this.aiWorkerRole, 'patches/*');
     this.modelAuthSecret.grantRead(this.aiWorkerRole);
+
+    // 2b. Persistent Antigravity (agy) Worker Role (ADR-0015):
+    // Mounts ONLY its dedicated KMS EFS OAuth store and allows ECS Exec SSM channels for 1-time OOB login.
+    // Explicitly ZERO Secrets Manager (including ModelSubscriptionAuthSecret), ZERO S3, ZERO DSQL, ZERO EC2, ZERO ECS.
+    this.agyWorkerRole = new iam.Role(this, 'AgyWorkerTaskRole', {
+      roleName: `${prefix}-agy-worker-role`,
+      assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+    });
+    this.agyWorkerAuthFs.grant(
+      this.agyWorkerRole,
+      'elasticfilesystem:ClientMount',
+      'elasticfilesystem:ClientWrite',
+    );
+    this.agyWorkerRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'AgyWorkerSsmExecChannels',
+        actions: [
+          'ssmmessages:CreateControlChannel',
+          'ssmmessages:CreateDataChannel',
+          'ssmmessages:OpenControlChannel',
+          'ssmmessages:OpenDataChannel',
+        ],
+        resources: ['*'],
+      }),
+    );
 
     // 3. Verifier Role: reads bundle, pinned acceptance tests, and patch; writes verification attestation receipt only.
     // Explicitly NEVER granted operatorTokenSecret, modelAuthSecret, githubDraftPrSecret, or write access to bundles/sessions/patches.
@@ -633,7 +734,13 @@ export class AwsRuntimeStack extends Stack {
     this.controlPlaneRole.addToPolicy(
       new iam.PolicyStatement({
         actions: ['iam:PassRole'],
-        resources: [workerExecRole.roleArn, this.aiWorkerRole.roleArn, this.verifierRole.roleArn],
+        resources: [
+          workerExecRole.roleArn,
+          this.aiWorkerRole.roleArn,
+          agyWorkerExecRole.roleArn,
+          this.agyWorkerRole.roleArn,
+          this.verifierRole.roleArn,
+        ],
         conditions: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } },
       }),
     );
@@ -645,6 +752,14 @@ export class AwsRuntimeStack extends Stack {
       allowAllOutbound: false,
     });
     workerSg.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), 'Allow outbound HTTPS to AWS ECR/S3/KMS and model endpoints');
+
+    // Persistent agy Worker SG: ZERO inbound rules; outbound HTTPS + Control Plane 4310 + dedicated agy EFS 2049 only.
+    const agyWorkerSg = new ec2.SecurityGroup(this, 'AgyWorkerSecurityGroup', {
+      vpc,
+      description: `HIVEMIND ${prefix} persistent agy worker SG (zero inbound; HTTPS + Control Plane + agy EFS only)`,
+      allowAllOutbound: false,
+    });
+    agyWorkerSg.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), 'Allow outbound HTTPS to Antigravity/Google OAuth, ECR, and SSM');
 
     // Model Factory training instances launched in the hub region. Zero inbound; outbound HTTPS only.
     // It is a separate group so a training instance cannot reach the Control Plane port, which the
@@ -677,7 +792,11 @@ export class AwsRuntimeStack extends Stack {
     });
     controlPlaneSg.addIngressRule(workerSg, ec2.Port.tcp(4310), 'Allow VPC Fargate Spot workers/verifiers to call control-plane');
     workerSg.addEgressRule(controlPlaneSg, ec2.Port.tcp(4310), 'Allow workers/verifiers to reach control-plane');
+    controlPlaneSg.addIngressRule(agyWorkerSg, ec2.Port.tcp(4310), 'Allow persistent agy worker to call control-plane');
+    agyWorkerSg.addEgressRule(controlPlaneSg, ec2.Port.tcp(4310), 'Allow persistent agy worker to reach control-plane');
     efsSg.addIngressRule(controlPlaneSg, ec2.Port.tcp(2049), 'Allow control-plane EFS SQLite mount only');
+    agyEfsSg.addIngressRule(agyWorkerSg, ec2.Port.tcp(2049), 'Allow persistent agy worker KMS EFS auth mount only');
+    agyWorkerSg.addEgressRule(agyEfsSg, ec2.Port.tcp(2049), 'Allow persistent agy worker to mount KMS EFS auth store');
 
     // Private DNS name of the Control Plane inside the hub VPC. ECS registers the task's IP when it is
     // healthy and removes it when it stops; workers resolve the name on each new connection.
@@ -687,6 +806,65 @@ export class AwsRuntimeStack extends Stack {
       description: `HIVEMIND ${prefix} private names (Control Plane API for workers)`,
     });
     const controlPlaneHost = `control-plane.${prefix}.internal`;
+
+    // Persistent Antigravity (agy) Worker Task Definition (ADR-0015):
+    // Launched on-demand on Fargate On-Demand with enableExecuteCommand for 1-time SSM OOB login and
+    // unattended delivery execution; mounts ONLY its dedicated KMS-encrypted EFS Access Point (/agy-auth, 0700).
+    const agyWorkerPlatform = {
+      cpuArchitecture: agyWorkerArch === 'X86_64' ? ecs.CpuArchitecture.X86_64 : ecs.CpuArchitecture.ARM64,
+      operatingSystemFamily: ecs.OperatingSystemFamily.LINUX,
+    };
+    const agyWorkerTaskDef = new ecs.FargateTaskDefinition(this, 'AgyWorkerTaskDef', {
+      family: `${prefix}-agy-worker`,
+      cpu: agyWorkerCpu,
+      memoryLimitMiB: agyWorkerMemoryMiB,
+      ephemeralStorageGiB,
+      runtimePlatform: agyWorkerPlatform,
+      executionRole: agyWorkerExecRole,
+      taskRole: this.agyWorkerRole,
+      volumes: [
+        {
+          name: 'agy-auth-data',
+          efsVolumeConfiguration: {
+            fileSystemId: this.agyWorkerAuthFs.fileSystemId,
+            transitEncryption: 'ENABLED',
+            authorizationConfig: {
+              accessPointId: this.agyWorkerAuthAccessPoint.accessPointId,
+              iam: 'ENABLED',
+            },
+          },
+        },
+      ],
+    });
+    const agyContainer = agyWorkerTaskDef.addContainer('agy-worker', {
+      image: ecs.ContainerImage.fromEcrRepository(agyWorkerRepo, 'latest'),
+      logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'agy-worker', logGroup }),
+      linuxParameters: new ecs.LinuxParameters(this, 'AgyWorkerLinuxParams', { initProcessEnabled: true }),
+      stopTimeout: Duration.seconds(60),
+      environment: {
+        HOME: '/agy-home',
+        HIVEMIND_API_URL: `http://${controlPlaneHost}:4310`,
+        HIVEMIND_PROVIDER: 'agy',
+        HIVEMIND_WORKER_MODE: 'delivery',
+        HIVEMIND_WORKER_ID: `${prefix}-agy-worker`,
+        HIVEMIND_WORK_ROOT: '/app/.work',
+        HIVEMIND_AGY_AUTH_HOME: '/agy-home',
+        HIVEMIND_AGY_LOCK_FILE: '/agy-home/.hivemind-agy.lock',
+        HIVEMIND_AGY_SANDBOX: 'true',
+        HIVEMIND_AGY_REQUIRE_SANDBOX: 'true',
+        HIVEMIND_AGY_STRICT_AUTH_ENV: 'true',
+        HIVEMIND_AGY_REQUIRE_AUTH_STORE: 'true',
+        HIVEMIND_AGY_EXIT_ON_AUTH_EXPIRED: 'true',
+        HIVEMIND_AGY_MODE: 'accept-edits',
+        HIVEMIND_AGY_OUTPUT_FORMAT: 'json',
+        HIVEMIND_AGY_IDLE_TIMEOUT_MS: String(agyWorkerIdleTimeoutMs),
+        HIVEMIND_AGY_MAX_LIFETIME_MS: String(agyWorkerMaxLifetimeMs),
+      },
+      secrets: {
+        HIVEMIND_WORKER_TOKEN: ecs.Secret.fromSecretsManager(this.workerTokenSecret),
+      },
+    });
+    agyContainer.addMountPoints({ containerPath: '/agy-home', sourceVolume: 'agy-auth-data', readOnly: false });
 
     const controlPlaneTaskDef = new ecs.FargateTaskDefinition(this, 'ControlPlaneTaskDef', {
       family: `${prefix}-control-plane`,
@@ -724,6 +902,9 @@ export class AwsRuntimeStack extends Stack {
         HIVEMIND_ECS_CLUSTER: this.cluster.clusterName,
         HIVEMIND_ECS_CLUSTER_ARN: this.cluster.clusterArn,
         HIVEMIND_AI_WORKER_TASK_DEF: aiWorkerTaskDef.taskDefinitionArn,
+        HIVEMIND_AGY_WORKER_TASK_DEF: agyWorkerTaskDef.taskDefinitionArn,
+        HIVEMIND_AGY_WORKER_TASK_FAMILY: agyWorkerTaskDef.family,
+        HIVEMIND_AGY_WORKER_SECURITY_GROUPS: agyWorkerSg.securityGroupId,
         HIVEMIND_VERIFIER_TASK_DEF: verifierTaskDef.taskDefinitionArn,
         HIVEMIND_WORKER_SUBNETS: vpc.publicSubnets.map((subnet) => subnet.subnetId).join(','),
         HIVEMIND_WORKER_SECURITY_GROUPS: workerSg.securityGroupId,
@@ -842,6 +1023,107 @@ export class AwsRuntimeStack extends Stack {
     );
     new CfnOutput(this, 'McpTunnelRoleArn', { value: this.mcpTunnelRole.roleArn });
 
+    // 7. Least-privilege SSM OOB login role for 1-time `agy acp --login` on the persistent agy Fargate task.
+    // Can launch/exec/stop ONLY the persistent agy worker task definition in this hub cluster; never touches
+    // Secrets Manager, S3, DSQL, or the Control Plane service/task definition.
+    this.agySsmLoginRole = new iam.Role(this, 'AgySsmLoginRole', {
+      roleName: `${prefix}-agy-ssm-login-role`,
+      assumedBy: new iam.AccountRootPrincipal(),
+      maxSessionDuration: Duration.hours(2),
+      description: '1-time AWS SSM (ECS Exec) OOB login to the persistent agy worker task only',
+    });
+    this.agySsmLoginRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'RunPersistentAgyWorkerForLogin',
+        actions: ['ecs:RunTask'],
+        resources: [agyWorkerTaskDef.taskDefinitionArn],
+        conditions: { ArnEquals: { 'ecs:cluster': this.cluster.clusterArn } },
+      }),
+    );
+    this.agySsmLoginRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'PassPersistentAgyWorkerRolesOnly',
+        actions: ['iam:PassRole'],
+        resources: [agyWorkerExecRole.roleArn, this.agyWorkerRole.roleArn],
+        conditions: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } },
+      }),
+    );
+    this.agySsmLoginRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ListClusterTasksForAgyLogin',
+        actions: ['ecs:ListTasks'],
+        resources: ['*'],
+        conditions: { ArnEquals: { 'ecs:cluster': this.cluster.clusterArn } },
+      }),
+    );
+    this.agySsmLoginRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ExecAndStopAgyLoginTasks',
+        actions: ['ecs:DescribeTasks', 'ecs:StopTask', 'ecs:ExecuteCommand', 'ecs:TagResource'],
+        resources: [controlPlaneTaskArns],
+      }),
+    );
+    this.agySsmLoginRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'SsmSessionToAgyLoginTasks',
+        actions: ['ssm:StartSession'],
+        resources: [controlPlaneTaskArns],
+      }),
+    );
+    this.agySsmLoginRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ManageOwnAgyLoginSessions',
+        actions: ['ssm:TerminateSession', 'ssm:ResumeSession'],
+        resources: [this.formatArn({ service: 'ssm', resource: 'session', resourceName: '${aws:userid}-*' })],
+      }),
+    );
+    new CfnOutput(this, 'AgySsmLoginRoleArn', { value: this.agySsmLoginRole.roleArn });
+
+    // 8. Persistent agy Worker TTL Guard Lambda (EventBridge, every 5 minutes, $0 idle):
+    // Stops any `${prefix}-agy-worker` task exceeding agyWorkerMaxLifetimeMs even when Control Plane is down.
+    const agyTtlGuardRole = new iam.Role(this, 'AgyWorkerTtlGuardRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      managedPolicies: [
+        iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole'),
+      ],
+    });
+    agyTtlGuardRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ListHubClusterTasksForAgyTtlGuard',
+        actions: ['ecs:ListTasks'],
+        resources: ['*'],
+        conditions: { ArnEquals: { 'ecs:cluster': this.cluster.clusterArn } },
+      }),
+    );
+    agyTtlGuardRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DescribeAndStopExpiredAgyTasks',
+        actions: ['ecs:DescribeTasks', 'ecs:StopTask'],
+        resources: [controlPlaneTaskArns],
+      }),
+    );
+    this.agyWorkerTtlGuardFn = new lambda.Function(this, 'AgyWorkerTtlGuardFn', {
+      functionName: `${prefix}-agy-ttl-guard`,
+      runtime: lambda.Runtime.NODEJS_22_X,
+      handler: 'index.handler',
+      code: lambda.Code.fromAsset(bundleLambda('agy-worker-ttl-guard.ts')),
+      timeout: Duration.seconds(60),
+      memorySize: 256,
+      role: agyTtlGuardRole,
+      environment: {
+        HIVEMIND_AWS_REGION: cfg.region,
+        HIVEMIND_ECS_CLUSTER_ARN: this.cluster.clusterArn,
+        HIVEMIND_AGY_WORKER_TASK_FAMILY: agyWorkerTaskDef.family,
+        HIVEMIND_AGY_MAX_LIFETIME_MS: String(agyWorkerMaxLifetimeMs),
+      },
+      description: 'Autonomous $0-idle TTL Guard stopping expired persistent agy-worker ECS tasks',
+    });
+    new events.Rule(this, 'AgyWorkerTtlGuardSchedule', {
+      ruleName: `${prefix}-agy-ttl-guard-5m`,
+      schedule: events.Schedule.rate(Duration.minutes(5)),
+      targets: [new targets.LambdaFunction(this.agyWorkerTtlGuardFn)],
+    });
+
     // Multi-Region Model Factory TTL Guard: runs every 5 min on its own, so it also covers a Control Plane that is down (Spot interruption or desiredCount 0).
     // Fails closed: terminates any hivemind:managed-by=hivemind-model-factory instance past hivemind:expires-at or missing the tag.
     const ttlGuardRole = new iam.Role(this, 'ModelFactoryTtlGuardRole', {
@@ -911,6 +1193,14 @@ export class AwsRuntimeStack extends Stack {
     new CfnOutput(this, 'ControlPlaneServiceName', { value: controlPlaneService.serviceName });
     new CfnOutput(this, 'ControlPlaneTaskDefArn', { value: controlPlaneTaskDef.taskDefinitionArn });
     new CfnOutput(this, 'AiWorkerTaskDefArn', { value: aiWorkerTaskDef.taskDefinitionArn });
+    new CfnOutput(this, 'AgyWorkerTaskDefArn', { value: agyWorkerTaskDef.taskDefinitionArn });
+    new CfnOutput(this, 'AgyWorkerTaskFamily', { value: agyWorkerTaskDef.family });
+    new CfnOutput(this, 'AgyWorkerRepoUri', { value: agyWorkerRepo.repositoryUri });
+    new CfnOutput(this, 'AgyWorkerSecurityGroupId', { value: agyWorkerSg.securityGroupId });
+    new CfnOutput(this, 'AgyWorkerRoleArn', { value: this.agyWorkerRole.roleArn });
+    new CfnOutput(this, 'AgyWorkerAuthFileSystemId', { value: this.agyWorkerAuthFs.fileSystemId });
+    new CfnOutput(this, 'AgyWorkerAuthAccessPointId', { value: this.agyWorkerAuthAccessPoint.accessPointId });
+    new CfnOutput(this, 'AgyWorkerTtlGuardFunctionName', { value: this.agyWorkerTtlGuardFn.functionName });
     new CfnOutput(this, 'VerifierTaskDefArn', { value: verifierTaskDef.taskDefinitionArn });
     new CfnOutput(this, 'ControlPlaneSecurityGroupId', { value: controlPlaneSg.securityGroupId });
     new CfnOutput(this, 'WorkerSecurityGroupId', { value: workerSg.securityGroupId });

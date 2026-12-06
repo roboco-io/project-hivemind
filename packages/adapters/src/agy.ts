@@ -47,7 +47,29 @@ const VALID_MODES = new Set<AgyMode>(['accept-edits', 'auto', 'plan']);
 const VALID_FORMATS = new Set<AgyOutputFormat>(['json', 'stream-json']);
 const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,200}$/;
 const AUTH_ERROR_PATTERN =
-  /\b(?:auth(?:entication)?[_ -]?(?:expired|failed|error|required)|unauthenticated|unauthorized|login[_ -]?required|not logged in|session[_ -]?expired|token[_ -]?expired|re-?authenticate|please log in|invalid[_ -]?grant|oauth)\b/i;
+  /\b(?:auth(?:entication)?[_ -]?(?:expired|failed|error|required)|unauthenticated|unauthorized|login[_ -]?required|not logged in|session[_ -]?expired|token[_ -]?expired|token has been expired or revoked|re-?authenticate|please log in|invalid[_ -]?grant|oauth)\b/i;
+const INTERACTIVE_AUTH_PROMPT_PATTERN =
+  /(?:accounts\.google\.com\/o\/oauth2|enter (?:the )?authorization code|paste (?:the )?(?:authorization )?code|open (?:this|the following) url in (?:your|a) browser|token has been expired or revoked|invalid_grant|authentication expired|session expired.*log ?in|please log ?in|agy acp --login)/i;
+
+export const FORBIDDEN_AGY_BILLING_ENV_VARS = [
+  'GEMINI_API_KEY',
+  'AGY_ADC_AUTH',
+  'GOOGLE_API_KEY',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_GENAI_USE_VERTEXAI',
+] as const;
+
+/**
+ * Refuses API-key / GCP ADC / Vertex pay-as-you-go environment variables in strict persistent `agy` mode.
+ */
+export function assertNoForbiddenAgyBillingEnv(env: NodeJS.ProcessEnv): void {
+  const present = FORBIDDEN_AGY_BILLING_ENV_VARS.filter((name) => Boolean(env[name]?.trim()));
+  if (present.length > 0) {
+    throw new Error(
+      `Forbidden Antigravity API-key/GCP billing environment variable(s) configured: ${present.join(', ')}. Consumer OOB login only.`,
+    );
+  }
+}
 
 const record = (value: unknown): JsonRecord | null =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as JsonRecord) : null;
@@ -285,6 +307,23 @@ export async function invokeAgyCli(options: AgyCliInvocationOptions): Promise<Ag
   const env = processEnvironment(options.home ?? process.env.HOME ?? homedir(), 'agy');
   const redact = (value: string) => redactAgyOutput(value, options.redactSecrets ?? []);
 
+  // Fail-fast controller: if agy prints an interactive OOB login prompt or expired-token error on stderr
+  // and blocks waiting for input on a headless host, abort immediately instead of waiting for timeoutMs.
+  const failFastController = new AbortController();
+  const childSignal = AbortSignal.any([options.signal, failFastController.signal]);
+  let authFailFastTriggered = false;
+  let stderrWindow = '';
+  const watchStderrForAuthPrompt = (chunk: Buffer) => {
+    if (authFailFastTriggered) return;
+    stderrWindow = (stderrWindow + chunk.toString('utf8')).slice(-4096);
+    if (INTERACTIVE_AUTH_PROMPT_PATTERN.test(stderrWindow)) {
+      authFailFastTriggered = true;
+      failFastController.abort(new Error('Antigravity authentication expired'));
+    }
+  };
+  const authExpiredMessage =
+    'Authentication expired: Antigravity OAuth session expired, revoked, or missing. Re-authenticate via SSM OOB login (`agy acp --login`).';
+
   if (outputFormat === 'stream-json') {
     let invalid = false;
     let sawErrorEvent = false;
@@ -369,15 +408,42 @@ export async function invokeAgyCli(options: AgyCliInvocationOptions): Promise<Ag
       }
     };
 
-    const execution = await runProcess(command, {
-      cwd: options.cwd,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs ?? 600_000,
-      input: options.prompt,
-      env,
-      maxOutputBytes: 1_000_000,
-      onStdout: (chunk) => consume(decoder.write(chunk)),
-    });
+    let execution: Awaited<ReturnType<typeof runProcess>>;
+    const startedAt = Date.now();
+    try {
+      execution = await runProcess(command, {
+        cwd: options.cwd,
+        signal: childSignal,
+        timeoutMs: options.timeoutMs ?? 600_000,
+        input: options.prompt,
+        env,
+        maxOutputBytes: 1_000_000,
+        onStdout: (chunk) => consume(decoder.write(chunk)),
+        onStderr: watchStderrForAuthPrompt,
+      });
+    } catch (error) {
+      if (authFailFastTriggered && !options.signal.aborted) {
+        const stderr = redact(`${stderrWindow}\n${authExpiredMessage}`).slice(0, 16_000);
+        return {
+          summary: authExpiredMessage,
+          conversationId,
+          cacheWriteInputTokens: usageInfo.cacheWriteInputTokens,
+          reasoningOutputTokens: usageInfo.reasoningOutputTokens,
+          authError: true,
+          permissionDenied: false,
+          durationMs: Date.now() - startedAt,
+          evidence: {
+            status: 'error',
+            exitCode: null,
+            threadId: conversationId,
+            model,
+            usage: usageInfo.usage,
+            stderr,
+          },
+        };
+      }
+      throw error;
+    }
     consume(decoder.end());
     if (pending && !dropping) parseLine(pending);
 
@@ -435,14 +501,41 @@ export async function invokeAgyCli(options: AgyCliInvocationOptions): Promise<Ag
   }
 
   // Default: --output-format json
-  const execution = await runProcess(command, {
-    cwd: options.cwd,
-    signal: options.signal,
-    timeoutMs: options.timeoutMs ?? 600_000,
-    input: options.prompt,
-    env,
-    maxOutputBytes: 1_000_000,
-  });
+  let execution: Awaited<ReturnType<typeof runProcess>>;
+  const startedAt = Date.now();
+  try {
+    execution = await runProcess(command, {
+      cwd: options.cwd,
+      signal: childSignal,
+      timeoutMs: options.timeoutMs ?? 600_000,
+      input: options.prompt,
+      env,
+      maxOutputBytes: 1_000_000,
+      onStderr: watchStderrForAuthPrompt,
+    });
+  } catch (error) {
+    if (authFailFastTriggered && !options.signal.aborted) {
+      const stderr = redact(`${stderrWindow}\n${authExpiredMessage}`).slice(0, 16_000);
+      return {
+        summary: authExpiredMessage,
+        conversationId: options.conversationId ?? null,
+        cacheWriteInputTokens: null,
+        reasoningOutputTokens: null,
+        authError: true,
+        permissionDenied: false,
+        durationMs: Date.now() - startedAt,
+        evidence: {
+          status: 'error',
+          exitCode: null,
+          threadId: options.conversationId ?? null,
+          model: options.model ?? null,
+          usage: null,
+          stderr,
+        },
+      };
+    }
+    throw error;
+  }
 
   let result: JsonRecord | null = null;
   let rejection = '';

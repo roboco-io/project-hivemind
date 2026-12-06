@@ -11,7 +11,8 @@
 - `[index.ts:getAdapter]`: `provider`에 맞는 `AgentAdapter`를 반환한다. `mock`은 옵션 없이 동작한다. `codex`, `claude`, `agy`는 옵션이 없으면 오류를 던진다.
 - `[codex.ts:CodexOptions]`, `[codex.ts:createCodexAdapter]`: `codex exec --json`을 실행하고 JSON Lines 이벤트를 읽는 어댑터.
 - `[claude.ts:ClaudeOptions]`, `[claude.ts:createClaudeAdapter]`: `claude --print --output-format json`을 실행하고 결과 객체를 읽는 어댑터.
-- `[agy.ts:AgyOptions]`, `[agy.ts:createAgyAdapter]`, `[agy.ts:invokeAgyCli]`, `[agy.ts:buildAgyCommand]`, `[agy.ts:redactAgyOutput]`: 공식 `agy -p --output-format json|stream-json --mode ... --sandbox`를 실행하고 결과·사용량·대화 ID를 수집하며 토큰/자격을 가리는 어댑터.
+- `[agy.ts:AgyOptions]`, `[agy.ts:createAgyAdapter]`, `[agy.ts:invokeAgyCli]`, `[agy.ts:buildAgyCommand]`, `[agy.ts:redactAgyOutput]`, `[agy.ts:assertNoForbiddenAgyBillingEnv]` - 공식 `agy -p --output-format json|stream-json --mode ... --sandbox`를 실행하고 결과·사용량·대화 ID를 수집하며, 대화형 OOB 프롬프트/인증 만료 시 즉시 중단하고 토큰·금지 과금 환경 변수를 차단하는 어댑터.
+- `[aws-persistent-agy-driver.ts:AwsPersistentAgyWorkerDriver]`, `[aws-persistent-agy-driver.ts:sweepExpiredAgyWorkerTasks]` - AWS 영속 Fargate+EFS `agy` 워커 단일 기동(`ListTasks` + On-Demand `RunTask`)과 TTL Guard Lambda용 만료 태스크 정리 어댑터.
 - `[local-execution.ts:LocalExecutionOptions]`: `repositoryPath`, `worktreeRoot`, `repositoryId`, `model`, `testCommand`, `setupCommand`, `timeoutMs`, `testTimeoutMs`.
 - `[local-execution.ts:AgentInvocation]`, `[local-execution.ts:LocalProvider]`, `[local-execution.ts:InvokeAgent]`: 에이전트 호출 결과와 호출 함수의 타입.
 - `[local-execution.ts:taskPrompt]`: 작업 제목과 지시를 에이전트 프롬프트로 만든다.

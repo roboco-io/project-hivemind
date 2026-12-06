@@ -8,7 +8,7 @@ HIVEMIND_ECS_CLUSTER ?= hivemind-runtime-cluster
 HIVEMIND_CONTROL_PLANE_SERVICE ?= hivemind-runtime-control-plane
 HIVEMIND_LOCAL_PORT ?= 4310
 
-.PHONY: help token operator-token open tunnel-stop project-bootstrap aws-status aws-up aws-down aws-tunnel check
+.PHONY: help token operator-token open tunnel-stop project-bootstrap aws-status aws-up aws-down aws-tunnel aws-agy-login check
 
 help: ## 사용 가능한 명령어 목록 표시
 	@printf "HIVEMIND 운영 단축 명령어\n\n"
@@ -101,6 +101,11 @@ aws-tunnel: ## AWS Control Plane으로 로컬 SSM 포트 포워딩 터널 열기
 		HIVEMIND_CONTROL_PLANE_SERVICE="$(HIVEMIND_CONTROL_PLANE_SERVICE)" \
 		HIVEMIND_LOCAL_PORT="$(HIVEMIND_LOCAL_PORT)" \
 		node --import ./infrastructure/aws-runtime/node_modules/tsx/dist/loader.mjs scripts/aws-ssm-tunnel.ts
+
+aws-agy-login: ## AWS 영속 agy 워커에 SSM(ECS Exec)으로 접속해 1회 OOB 로그인(agy acp --login) 수행
+	@AWS_PROFILE="$(AWS_PROFILE)" \
+		HIVEMIND_AWS_REGION="$(HIVEMIND_AWS_REGION)" \
+		node --import ./infrastructure/aws-runtime/node_modules/tsx/dist/loader.mjs scripts/aws-agy-ssm-login.ts $(ARGS)
 
 check: ## 타입 검사, 빌드 및 전체 자동 테스트 실행
 	@npm run check

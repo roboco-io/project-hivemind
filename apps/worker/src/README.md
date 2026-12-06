@@ -10,7 +10,8 @@
 - `[worker.ts:WorkerConfig]` - `apiUrl`, `workerId`, `workerToken`, `fetchImpl`, `heartbeatMs`, `adapter`, `provider`, `repositoryId`.
 - `[config.ts:loadWorkerSettings]` - 환경 변수에서 `WorkerSettings`를 만든다.
 - `[config.ts:WorkerSettings]`, `[config.ts:LocalWorkerSettings]`, `[config.ts:SelfHostedDeliverySettings]` - 워커 설정과 `codex`·`claude`·`agy` 제공자용 로컬·자체 호스팅 실행 설정.
-- `[delivery-worker.ts:runDeliveryOnce]`, `[delivery-worker.ts:createControlPlaneDeliveryArtifactsPort]` - 자체 호스팅 SW 전달 워커의 `/api/delivery/*` pull/claim, heartbeat, HTTP/SSM 아티팩트 중계, `agy` 실행과 완료/실패 보고.
+- `[delivery-worker.ts:runDeliveryOnce]`, `[delivery-worker.ts:runDeliveryLoop]`, `[delivery-worker.ts:createControlPlaneDeliveryArtifactsPort]` - 자체 호스팅·AWS 영속 SW 전달 워커의 `/api/delivery/*` pull/claim, heartbeat, HTTP/SSM 아티팩트 중계, `agy` 실행, 유휴/최대수명 종료와 인증 만료 즉시 종료.
+- `[agy-auth-guard.ts:acquireAgyAuthLock]`, `[agy-auth-guard.ts:assertIsolatedAgyPaths]`, `[agy-auth-guard.ts:hardenAgyAuthStore]`, `[agy-auth-guard.ts:collectAgyCredentialSecrets]`, `[agy-auth-guard.ts:AgyAuthenticationExpiredError]` - 영속 `agy` 워커의 작업 공간·자격 경로 분리, `~/.gemini` 0700 강제·메모리 비밀 수집, 배타 파일 잠금 직렬화 및 인증 만료 오류 타입.
 - `[main.ts]` - 실행 진입점. `--once` 인자가 있으면 한 번만 실행하고, 없으면 2초 간격으로 반복한다.
 
 `[config.ts:loadWorkerSettings]`가 읽는 환경 변수는 `HIVEMIND_PROVIDER`, `HIVEMIND_API_URL`, `HIVEMIND_WORKER_ID`, `HIVEMIND_WORKER_TOKEN`, `HIVEMIND_REPO_PATH`, `HIVEMIND_WORKTREE_ROOT`, `HIVEMIND_CODEX_BIN`, `HIVEMIND_CLAUDE_BIN`, `HIVEMIND_CODEX_MODEL`, `HIVEMIND_CLAUDE_MODEL`, `HIVEMIND_TEST_COMMAND`, `HIVEMIND_SETUP_COMMAND`, `HIVEMIND_CODEX_TIMEOUT_MS`, `HIVEMIND_CLAUDE_TIMEOUT_MS`, `HIVEMIND_TEST_TIMEOUT_MS`다. `mock`이면 `HIVEMIND_PROVIDER`, `HIVEMIND_API_URL`, `HIVEMIND_WORKER_ID`, `HIVEMIND_WORKER_TOKEN`만 읽는다. `codex`·`claude`이면 선택한 제공자의 `HIVEMIND_CODEX_*` 또는 `HIVEMIND_CLAUDE_*` 변수만 읽는다.

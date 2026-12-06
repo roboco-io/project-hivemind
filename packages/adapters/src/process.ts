@@ -10,6 +10,7 @@ export interface ProcessOptions {
   env?: NodeJS.ProcessEnv;
   maxOutputBytes?: number;
   onStdout?: (chunk: Buffer) => void;
+  onStderr?: (chunk: Buffer) => void;
 }
 
 export function processEnvironment(home: string, mode: boolean | 'claude' | 'agy' = false): NodeJS.ProcessEnv {
@@ -83,7 +84,11 @@ export async function runExecutable(executable: string, args: string[], options:
       try { options.onStdout?.(chunk); }
       catch (error) { processError = error instanceof Error ? error : new Error(String(error)); void stop(); }
     });
-    child.stderr.on('data',(chunk: Buffer) => { stderr = capture(stderr,chunk); });
+    child.stderr.on('data',(chunk: Buffer) => {
+      stderr = capture(stderr,chunk);
+      try { options.onStderr?.(chunk); }
+      catch (error) { processError = error instanceof Error ? error : new Error(String(error)); void stop(); }
+    });
     child.on('error',error => { processError = error; });
     child.stdin.on('error',() => undefined);
     child.stdin.end(options.input ?? '');

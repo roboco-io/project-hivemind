@@ -73,6 +73,15 @@ if (spokeRegion) {
       ...(process.env.HIVEMIND_COMPUTE_BUDGET_CAP_MICROS?.trim()
         ? { computeBudgetCapMicros: process.env.HIVEMIND_COMPUTE_BUDGET_CAP_MICROS.trim() }
         : {}),
+      ...(process.env.HIVEMIND_AGY_WORKER_ARCH?.trim()
+        ? { agyWorkerArchitecture: process.env.HIVEMIND_AGY_WORKER_ARCH.trim() as 'ARM64' | 'X86_64' }
+        : {}),
+      ...(process.env.HIVEMIND_AGY_IDLE_TIMEOUT_MS?.trim()
+        ? { agyWorkerIdleTimeoutMs: Number(process.env.HIVEMIND_AGY_IDLE_TIMEOUT_MS.trim()) }
+        : {}),
+      ...(process.env.HIVEMIND_AGY_MAX_LIFETIME_MS?.trim()
+        ? { agyWorkerMaxLifetimeMs: Number(process.env.HIVEMIND_AGY_MAX_LIFETIME_MS.trim()) }
+        : {}),
     },
   });
 }
