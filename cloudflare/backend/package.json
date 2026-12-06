@@ -14,5 +14,5 @@
     "deploy": "wrangler deploy --config wrangler.json"
   },
   "dependencies": { "@modelcontextprotocol/sdk": "1.32.2", "zod": "4.6.7" },
-  "devDependencies": { "typescript": "5.9.3", "@types/node": "24.10.1", "wrangler": "4.158.0" }
+  "devDependencies": { "typescript": "5.9.3", "@types/node": "24.10.1", "wrangler": "4.171.0" }
 }
