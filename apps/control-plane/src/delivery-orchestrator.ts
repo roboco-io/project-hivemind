@@ -99,6 +99,54 @@ export class DeliveryOrchestrator {
     return { s3Key, sha256: uploaded.sha256 };
   }
 
+  async getTaskBundleBytes(task: DeliveryTask, signal?: AbortSignal): Promise<Uint8Array> {
+    if (!task.bundle?.s3Key) {
+      throw new DomainError('Delivery task bundle S3 key is missing', 404);
+    }
+    return this.options.s3.getObject(task.bundle.s3Key, task.bundle.bundleSha256, signal);
+  }
+
+  async getTaskCheckpointBytes(task: DeliveryTask, signal?: AbortSignal): Promise<Uint8Array | null> {
+    if (!task.latestCheckpointRef) return null;
+    return this.options.s3.getObject(task.latestCheckpointRef, undefined, signal);
+  }
+
+  async uploadWorkerPatch(
+    taskId: string,
+    runId: string,
+    patch: string,
+    expectedSha256: string,
+    signal?: AbortSignal,
+  ): Promise<{ patchS3Key: string; patchSha256: string }> {
+    if (!/^[a-f0-9]{64}$/i.test(expectedSha256)) {
+      throw new DomainError('Invalid worker patchSha256', 400);
+    }
+    const patchBytes = Buffer.from(patch, 'utf8');
+    const actualSha = createHash('sha256').update(patchBytes).digest('hex');
+    if (actualSha !== expectedSha256.toLowerCase()) {
+      throw new DomainError('Uploaded patch SHA-256 mismatch', 400);
+    }
+    const patchS3Key = `patches/${taskId}/${runId}.patch`;
+    const uploaded = await this.options.s3.putObject(patchS3Key, patchBytes, 'text/x-diff', signal);
+    return { patchS3Key, patchSha256: uploaded.sha256 };
+  }
+
+  async uploadWorkerCheckpoint(
+    taskId: string,
+    runId: string,
+    checkpointJson: string,
+    signal?: AbortSignal,
+  ): Promise<{ checkpointS3Key: string; sha256: string }> {
+    const checkpointS3Key = `sessions/${taskId}/${runId}.json`;
+    const uploaded = await this.options.s3.putObject(
+      checkpointS3Key,
+      Buffer.from(checkpointJson, 'utf8'),
+      'application/json',
+      signal,
+    );
+    return { checkpointS3Key, sha256: uploaded.sha256 };
+  }
+
   async recordWorkerCompletion(
     taskId: string,
     runId: string,
@@ -122,6 +170,12 @@ export class DeliveryOrchestrator {
     options?: { excludeRegions?: string[] },
   ): Promise<DispatchResult> {
     const current = await this.options.store.get(taskId);
+    if (current.provider === 'agy') {
+      throw new DomainError(
+        'agy provider cannot be dispatched to ephemeral ECS Fargate Spot workers; use a self-hosted agy worker to pull/claim this task',
+        409,
+      );
+    }
     if (!current.bundle?.s3Key) {
       throw new Error('Delivery task requires an S3 bundle manifest before ECS dispatch');
     }
@@ -230,6 +284,10 @@ export class DeliveryOrchestrator {
     const updated = await this.options.store.recordVerification(taskId, attestation);
 
     if (updated.status === 'queued') {
+      // Self-hosted agy tasks wait in `queued` for the self-hosted worker to claim the next Ralph loop iteration.
+      if (updated.provider === 'agy') {
+        return { task: updated };
+      }
       // Failed verification within maxIterations -> automatically launch next Ralph loop iteration.
       const retried = await this.dispatchWorker(taskId, signal);
       return { task: retried.task, retried };
@@ -444,6 +502,7 @@ export class DeliveryOrchestrator {
    * A task without a recorded ECS task (created before the field existed) is left alone.
    */
   async reconcileRunningTasks(signal?: AbortSignal): Promise<DeliveryReconcileResult> {
+    await this.options.store.expireLeases();
     const graceMs = this.options.orphanGraceMs ?? 120_000;
     const running = (await this.options.store.list()).filter((t) => t.status === 'running' && t.activeRunId);
     const result: DeliveryReconcileResult = { checked: running.length, failed: [], untouched: [] };

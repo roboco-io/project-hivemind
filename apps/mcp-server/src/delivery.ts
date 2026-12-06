@@ -95,7 +95,7 @@ export function registerDeliveryOperatorTools(server: McpServer, options: Delive
       inputSchema: z.strictObject({
         title: z.string().trim().min(1).max(160),
         instructions: z.string().trim().min(1).max(12_000),
-        provider: z.enum(['codex', 'claude']),
+        provider: z.enum(['codex', 'claude', 'agy']),
         maxIterations: z.number().int().min(1).max(10).default(3),
         budgetMicros: z.number().int().min(0).max(1_000_000_000),
         acceptance: z.strictObject({

@@ -21,7 +21,10 @@
    - 독립 검증 컨테이너가 통과한 트리 해시(`verifiedTreeHash`)와 신뢰된 PR Publisher가 게시하는 트리 해시(`prTreeHash`)가 일치할 때만 격리 브랜치에 **Draft PR**을 자동 생성한다. `main`/`master` 직접 푸시와 자동 병합은 코드 레벨에서 금지한다.
    - Milestone 1에서는 운영자가 diff를 열지 않고 판단할 수 있었는지(`openedDiff`)와 판단 소요 시간(`durationMinutes`)을 중앙 저장소에 함께 기록한다.
 3. **제공자 범위 고정 및 Cloudflare 즉시 폐기·아카이브:**
-   - 제공자는 **Codex · Claude Code** 2종을 유지하고 Gemini(`agy`)는 제외한다(구독 OAuth 헤드리스 클라우드 이식의 비공식·약관/정지 위험).
+   - AWS 일회성 Fargate Spot 워커 컨테이너 제공자는 **Codex · Claude Code** 2종을 유지한다.
+   - **Antigravity CLI(`agy`) 허용 경계(2026-12-06 갱신, Issue #27):** 수정하지 않은 공식 `agy` 바이너리(v1.5.25 확인)의 비대화형 실행(`agy -p --output-format json|stream-json --mode ... --sandbox --conversation <id>`)과 워커 호스트에서의 사용자 직접 대화형/OOB 로그인은 허용하므로, **로컬·자체 호스팅 워커 경로**(`HIVEMIND_PROVIDER=agy`, 로컬 `/api/tasks/*` 및 SW 전달 `/api/delivery/*` pull/claim)를 지원한다. 단, 다음은 계속 금지한다:
+     - `GEMINI_API_KEY`, `AGY_ADC_AUTH` 등 API 키/ADC 기반 인증 및 GCP/Enterprise 종량제 경로
+     - 소비자 OAuth 토큰을 `hivemind-runtime/model-subscription-auth`(Secrets Manager)로 추출·저장하거나 일회성 Fargate Spot 컨테이너로 복사하는 방식(`DeliveryOrchestrator.dispatchWorker` 및 `aws-worker-auth`에서 코드 수준 차단)
    - 2026-11-25 사용자 결정에 따라 `cloudflare/` 백엔드는 즉시 폐기·아카이브하고 계정의 `hivemind-*` Cloudflare Worker·Container·이미지·R2 버킷을 전량 삭제했다. 이후 원격 실행은 AWS 단일 경로로만 진행한다.
 
 ## 결과

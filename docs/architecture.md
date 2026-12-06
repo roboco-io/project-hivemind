@@ -113,11 +113,12 @@ Claude는 `--restricted`, `--safe-mode`, `acceptEdits`와 Read·Edit·Write·Glo
 파일 도구의 범위를 작업 디렉터리로 제한하며 Bash·웹·에이전트·MCP 실행은 제공하지 않는다.
 이 정책은 Codex의 OS sandbox와 동일한 격리를 뜻하지 않는다.
 
-두 제공자는 같은 `local-execution` 계층으로 worktree·준비·테스트·diff 수집을 수행한다.
+세 제공자(Codex·Claude·Antigravity `agy`)는 같은 `local-execution` 계층으로 worktree·준비·테스트·diff 수집을 수행한다.
 선택적 준비 명령 후 설정된 테스트를 실행한다. 각 프로세스의 argv, 상태, 종료 코드,
-소요 시간과 stdout/stderr를 수집한다. Codex JSONL과 Claude 최종 JSON에서 세션 ID와 사용량을 수집한다.
-Claude는 프로세스 종료 코드와 JSON 성공 상태를 함께 확인하며 권한 거절·refusal·손상된 JSON을 실패로 처리한다.
-금액은 두 제공자 모두 미확정으로 보존한다.
+소요 시간과 stdout/stderr를 수집한다. Codex JSONL, Claude 최종 JSON, Antigravity `json`/`stream-json`에서 세션·대화 ID와 사용량을 수집한다.
+Claude와 Antigravity는 프로세스 종료 코드와 JSON 성공 상태를 함께 확인하며 권한 거절·인증 만료·refusal·손상된 JSON을 실패로 처리한다.
+Antigravity는 워커 호스트에 직접 로그인된 공식 `agy` 세션을 사용하며 `GEMINI_API_KEY`·`AGY_ADC_AUTH` 환경 변수를 전달하지 않는다.
+금액은 모든 실제 제공자에서 미확정(`null`)으로 보존한다.
 
 별도 `GIT_INDEX_FILE`에 base tree와 작업 변경을 반영해 실제 diff를 얻는다.
 추적 파일의 수정·삭제, 새 파일과 바이너리를 포함하며 원본 index를 바꾸지 않는다.
@@ -138,7 +139,7 @@ Git worktree는 파일 변경 격리이며 보안 컨테이너가 아니다.
 
 - `Task`: 지시, 고정 저장소 정책, 예산, 상태, 실행 ID, 결과와 diff.
 - `ExecutionEvidence`: base/HEAD, worktree, 실행·준비·테스트 상태와 출력, 사용량, 잘림 여부.
-  Codex는 `codex`, Claude는 `claude` 실행 메타데이터를 사용한다.
+  Codex는 `codex`, Claude는 `claude`, Antigravity는 `agy` 실행 메타데이터를 사용한다.
 - `Worker`: 제공자·실행 환경·저장소 ID, 마지막 연결 시각.
 - `HiveEvent`: 증가하는 sequence, taskId, runId, 종류, 시각과 부가 정보.
 - `Lease`: 해당 실행 워커에게만 전달하는 작업별 권한. 관제 상태 응답에 토큰을 넣지 않는다.

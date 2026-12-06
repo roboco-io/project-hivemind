@@ -13,7 +13,7 @@ export interface LocalExecutionOptions {
   testTimeoutMs?: number;
 }
 export interface AgentInvocation { summary: string; evidence: AgentRunEvidence }
-export type LocalProvider = 'codex' | 'claude';
+export type LocalProvider = 'codex' | 'claude' | 'agy';
 export type InvokeAgent = (workspace: Workspace, task: Task, signal: AbortSignal) => Promise<AgentInvocation>;
 const validCommand = (command: string[]) => Array.isArray(command) && command.length > 0 && command.length <= 32 && command.every(part => typeof part === 'string' && !!part.trim() && part.length <= 1000 && !part.includes('\0'));
 const notRun = (command: string[]): ProcessEvidence => ({command:[...command],status:'not_run',exitCode:null,durationMs:0,stdout:'',stderr:'',truncated:false});
@@ -25,7 +25,7 @@ export function createLocalAdapter(provider: LocalProvider, options: LocalExecut
 }
 
 export async function executeLocalTask(provider: LocalProvider, options: LocalExecutionOptions, task: Task, signal: AbortSignal, invoke: InvokeAgent): Promise<RunResult> {
-  const label = provider === 'codex' ? 'Codex' : 'Claude Code';
+  const label = provider === 'codex' ? 'Codex' : provider === 'claude' ? 'Claude Code' : 'Antigravity (agy)';
   if (task.provider !== provider || task.runtime !== 'local' || task.repositoryId !== (options.repositoryId ?? 'local') || task.testProfile !== 'default' || !task.runId || !task.baseCommit) throw new Error(`Task does not match the configured ${label} repository and test profile`);
   if (!task.testCommand || JSON.stringify(task.testCommand) !== JSON.stringify(options.testCommand)) throw new Error('Approved test command does not match the worker test profile');
   const workspace = await createWorkspace({repositoryPath:options.repositoryPath,worktreeRoot:options.worktreeRoot,runId:task.runId,baseCommit:task.baseCommit},signal);
@@ -46,5 +46,5 @@ export async function executeLocalTask(provider: LocalProvider, options: LocalEx
     const reason = change.headCommit !== workspace.baseCommit ? 'Unexpected Git HEAD change.' : agent.evidence.status !== 'passed' ? `${label} ${agent.evidence.status}.` : setup && setup.status !== 'passed' ? `Setup ${setup.status}.` : `Tests ${tests.status}.`;
     summary = `${summary.slice(0,11800)}\nExecution failed: ${reason}`;
   }
-  return {summary,diff:change.diff,actualCostMicros:null,execution:{repositoryId:options.repositoryId ?? 'local',baseCommit:workspace.baseCommit,headCommit:change.headCommit,worktreePath:workspace.path,diffTruncated:change.diffTruncated,status:succeeded ? 'succeeded' : 'failed',...(setup ? {setup} : {}),tests,...(provider === 'codex' ? {codex:agent.evidence} : {claude:agent.evidence})}};
+  return {summary,diff:change.diff,actualCostMicros:null,execution:{repositoryId:options.repositoryId ?? 'local',baseCommit:workspace.baseCommit,headCommit:change.headCommit,worktreePath:workspace.path,diffTruncated:change.diffTruncated,status:succeeded ? 'succeeded' : 'failed',...(setup ? {setup} : {}),tests,[provider]:agent.evidence}};
 }

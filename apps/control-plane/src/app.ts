@@ -182,9 +182,10 @@ const executionProperties = {
   worktreePath:{...string,maxLength:4096},diffTruncated:{type:'boolean'},status:{type:'string',enum:['succeeded','failed']},setup:processEvidence,tests:processEvidence,
   codex:{type:'object',additionalProperties:false,required:Object.keys(agentProperties),properties:agentProperties},
   claude:{type:'object',additionalProperties:false,required:Object.keys(agentProperties),properties:agentProperties},
+  agy:{type:'object',additionalProperties:false,required:Object.keys(agentProperties),properties:agentProperties},
 };
-const executionEvidence = {anyOf:[{type:'null'},{type:'object',additionalProperties:false,required:Object.keys(executionProperties).filter(key=>!['setup','codex','claude'].includes(key)),properties:executionProperties}]};
-const taskProperties = {title:{...string,maxLength:160},instructions:{...string,maxLength:12000},budgetMicros:{type:'integer',minimum:0,maximum:1000000000},provider:{type:'string',enum:['mock','codex','claude']},runtime:{type:'string',enum:['local','ecs','cloudflare']},repositoryId:{...string,maxLength:120},baseCommit:{type:'string',pattern:'^[a-fA-F0-9]{40}$'},testProfile:{...string,maxLength:120}};
+const executionEvidence = {anyOf:[{type:'null'},{type:'object',additionalProperties:false,required:Object.keys(executionProperties).filter(key=>!['setup','codex','claude','agy'].includes(key)),properties:executionProperties}]};
+const taskProperties = {title:{...string,maxLength:160},instructions:{...string,maxLength:12000},budgetMicros:{type:'integer',minimum:0,maximum:1000000000},provider:{type:'string',enum:['mock','codex','claude','agy']},runtime:{type:'string',enum:['local','ecs','cloudflare']},repositoryId:{...string,maxLength:120},baseCommit:{type:'string',pattern:'^[a-fA-F0-9]{40}$'},testProfile:{...string,maxLength:120}};
 const taskRequired = ['title','instructions','budgetMicros','provider','runtime'];
 
 export function buildApp(options: AppOptions = {}) {
@@ -365,7 +366,7 @@ export function buildApp(options: AppOptions = {}) {
   for (const [route,file,mime] of [['/','index.html','text/html'],['/app.js','app.js','application/javascript'],['/tool-audit.js','tool-audit.js','application/javascript'],['/charts.js','charts.js','application/javascript'],['/monitor.js','monitor.js','application/javascript'],['/styles.css','styles.css','text/css'],['/brand/hivemind-logo.png','brand/hivemind-logo.png','image/png'],['/brand/hivemind-bee.png','brand/hivemind-bee.png','image/png']] as const) {
     app.get(route,async (_request,reply) => reply.type(mime.startsWith('image/') ? mime : mime+'; charset=utf-8').send(await readFile(fileURLToPath(new URL(file,staticRoot)))));
   }
-  app.get('/api/capabilities',{preHandler:operator},async () => ({providers:options.repository ? ['mock','codex','claude'] : ['mock'],repository:options.repository ?? null,...(options.cloudflare ? {cloudflare:{...options.cloudflare.capabilities(),...(options.workflows?{workflows:true}:{})}} : {})}));
+  app.get('/api/capabilities',{preHandler:operator},async () => ({providers:options.repository ? ['mock','codex','claude','agy'] : ['mock'],repository:options.repository ?? null,...(options.cloudflare ? {cloudflare:{...options.cloudflare.capabilities(),...(options.workflows?{workflows:true}:{})}} : {})}));
   app.get('/api/state',{preHandler:operator},async () => ({...store.state(),...(options.cloudflare ? {cloudflare:options.cloudflare.state()} : {})}));
   app.get('/api/monitor/snapshot',{preHandler:operator},async () => {
     const [projectList, projectEvents, deliveryTasks, deliveryEvents, computeJobs, computeEvents, collabSessions, autonomyTriggers, autonomyEvents] = await Promise.all([
@@ -447,7 +448,7 @@ export function buildApp(options: AppOptions = {}) {
     preHandler:operator,schema:body({reason:string}),
   },async request => store.cancel(request.params.id,request.body.reason));
   app.post<{Body:{workerId:string;provider:Provider;runtime:Runtime;repositoryId?:string}}>('/api/workers/register',{
-    preHandler:worker,schema:body({workerId:{...string,maxLength:120},provider:{type:'string',enum:['mock','codex','claude']},runtime:{const:'local',type:'string'},repositoryId:{...string,maxLength:120}},['workerId','provider','runtime']),
+    preHandler:worker,schema:body({workerId:{...string,maxLength:120},provider:{type:'string',enum:['mock','codex','claude','agy']},runtime:{const:'local',type:'string'},repositoryId:{...string,maxLength:120}},['workerId','provider','runtime']),
   },async request => store.register(request.body.workerId,request.body.provider,request.body.runtime,request.body.repositoryId));
   app.post<{Body:{workerId:string}}>('/api/workers/claim',{
     preHandler:worker,schema:body({workerId:{...string,maxLength:120}}),

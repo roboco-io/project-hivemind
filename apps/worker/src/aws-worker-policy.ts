@@ -116,6 +116,10 @@ export function buildWorkerCliCommand(options: {
     HIVEMIND_ALLOW_SUBAGENTS: allowSubagents ? 'true' : 'false',
   };
 
+  if (options.provider === 'agy') {
+    throw new Error('agy cannot run inside an ephemeral ECS Fargate worker; use the self-hosted agy delivery worker');
+  }
+
   if (options.provider === 'codex') {
     const sandboxMode = options.sandboxMode ?? 'danger-full-access';
     return {

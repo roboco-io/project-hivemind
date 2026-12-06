@@ -14,6 +14,7 @@ import type {
   CreateDeliveryTask,
   DeliveryChangeSummary,
   DeliveryEvent,
+  DeliveryLease,
   DeliveryModelUsage,
   DeliveryPolicy,
   DeliveryPreflightReport,
@@ -27,14 +28,37 @@ import type {
 } from '../../contracts/src/delivery.js';
 import type { RegionPlacementDecision, RegionRoutingPolicy } from '../../contracts/src/multi-region.js';
 import { validateRegionRoutingPolicy } from './multi-region.js';
-import { DomainError, text } from './store.js';
+import { DomainError, equalSecret, text } from './store.js';
 import { DEFAULT_PROJECT_ID, validateProjectId } from './projects.js';
 
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
+const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,200}$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const PROTECTED_BRANCHES = new Set(['main', 'master']);
 const TERMINAL_STATUSES = new Set(['approved', 'rejected', 'failed', 'cancelled']);
+const DEFAULT_SELF_HOSTED_LEASE_MS = 60_000;
+
+type StoredDeliveryTask = DeliveryTask & { activeLeaseTokenHash?: string | null };
+
+function publicTask(task: StoredDeliveryTask): DeliveryTask {
+  const copy = structuredClone(task);
+  delete copy.activeLeaseTokenHash;
+  return copy;
+}
+
+function clearLeaseFields(task: StoredDeliveryTask): void {
+  task.activeLeaseExpiresAt = null;
+  delete task.activeLeaseTokenHash;
+}
+
+function validateLeaseMs(value: number | undefined): number {
+  const ms = value ?? DEFAULT_SELF_HOSTED_LEASE_MS;
+  if (!Number.isSafeInteger(ms) || ms < 5_000 || ms > 300_000) {
+    throw new DomainError('leaseMs must be an integer between 5000 and 300000', 400);
+  }
+  return ms;
+}
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -362,8 +386,8 @@ export function assertPatchDoesNotTouchAcceptancePaths(
 }
 
 function validateProvider(value: unknown): DeliveryProvider {
-  if (value !== 'codex' && value !== 'claude') {
-    throw new DomainError('Only codex and claude providers are supported for AWS SW delivery', 400);
+  if (value !== 'codex' && value !== 'claude' && value !== 'agy') {
+    throw new DomainError('Only codex, claude and agy providers are supported for SW delivery', 400);
   }
   return value;
 }
@@ -482,18 +506,66 @@ export class DeliveryStore {
     return new Date(this.now()).toISOString();
   }
 
-  private load(id: string): DeliveryTask {
-    const task = this.txState().docs.get(id);
+  private load(id: string): StoredDeliveryTask {
+    const task = this.txState().docs.get(id) as StoredDeliveryTask | undefined;
     if (!task) throw new DomainError('Delivery task not found', 404);
     return structuredClone(task);
   }
 
-  private save(task: DeliveryTask): DeliveryTask {
+  private save(task: StoredDeliveryTask): DeliveryTask {
     task.updatedAt = this.timestamp();
     const state = this.txState();
     state.docs.set(task.id, structuredClone(task));
     state.dirtyIds.add(task.id);
-    return structuredClone(task);
+    return publicTask(task);
+  }
+
+  private expireLeasesInTx(): number {
+    const nowMs = this.now();
+    let expired = 0;
+    for (const raw of this.txState().docs.values()) {
+      const stored = raw as StoredDeliveryTask;
+      if (
+        stored.status === 'running' &&
+        typeof stored.activeLeaseTokenHash === 'string' &&
+        stored.activeLeaseExpiresAt != null &&
+        stored.activeLeaseExpiresAt <= nowMs
+      ) {
+        const task = this.load(stored.id);
+        const expiredRunId = task.activeRunId;
+        const expiredWorkerId = task.activeWorkerId;
+        task.status = 'failed';
+        task.waitReason = null;
+        task.failureReason = 'Self-hosted worker lease expired; manual resubmission required';
+        task.activeRunId = null;
+        task.activeWorkerId = null;
+        clearLeaseFields(task);
+        this.save(task);
+        this.emit(task.id, 'delivery.lease_expired', {
+          runId: expiredRunId,
+          workerId: expiredWorkerId,
+        });
+        expired += 1;
+      }
+    }
+    return expired;
+  }
+
+  private assertClaimedLeaseInTx(task: StoredDeliveryTask, workerId: string, runId: string, leaseToken: string): void {
+    const nowMs = this.now();
+    if (
+      task.status !== 'running' ||
+      task.activeRunId !== runId ||
+      task.activeWorkerId !== workerId ||
+      typeof task.activeLeaseTokenHash !== 'string' ||
+      task.activeLeaseExpiresAt == null ||
+      task.activeLeaseExpiresAt <= nowMs ||
+      typeof leaseToken !== 'string' ||
+      !leaseToken ||
+      !equalSecret(sha256Hex(leaseToken), task.activeLeaseTokenHash)
+    ) {
+      throw new DomainError('Invalid or expired delivery lease, or task is not running', 409);
+    }
   }
 
   private emit(taskId: string, type: string, data: Record<string, unknown>): void {
@@ -501,14 +573,23 @@ export class DeliveryStore {
   }
 
   async list(projectId?: string): Promise<DeliveryTask[]> {
-    const docs = await this.repository.listDocs();
+    const docs = (await this.repository.listDocs()).map((doc) => publicTask(doc as StoredDeliveryTask));
     return projectId ? docs.filter((t) => (t.projectId ?? DEFAULT_PROJECT_ID) === projectId) : docs;
   }
 
   async get(id: string): Promise<DeliveryTask> {
     const task = await this.repository.getDoc(id);
     if (!task) throw new DomainError('Delivery task not found', 404);
-    return task;
+    return publicTask(task as StoredDeliveryTask);
+  }
+
+  async hasActiveSelfHostedLease(id: string): Promise<boolean> {
+    const task = (await this.repository.getDoc(id)) as StoredDeliveryTask | null;
+    return Boolean(task && task.status === 'running' && typeof task.activeLeaseTokenHash === 'string');
+  }
+
+  async expireLeases(): Promise<number> {
+    return this.tx(() => this.expireLeasesInTx());
   }
 
   async events(taskId?: string): Promise<DeliveryEvent[]> {
@@ -627,7 +708,7 @@ export class DeliveryStore {
       }
       const cleanReason = text(reason, 'reason', 1000);
       task.status = 'queued';
-      task.waitReason = 'queued_for_worker_dispatch';
+      task.waitReason = task.provider === 'agy' ? 'queued_for_self_hosted_worker' : 'queued_for_worker_dispatch';
       task.approvedAt = this.timestamp();
       task.approvalReason = cleanReason;
       const saved = this.save(task);
@@ -658,6 +739,171 @@ export class DeliveryStore {
         runId: cleanRun,
         iteration: saved.currentIteration,
         checkpointRef: saved.latestCheckpointRef,
+      });
+      return saved;
+    });
+  }
+
+  /**
+   * Atomically claims the oldest queued delivery task for a self-hosted worker (e.g. `agy`) and issues
+   * an execution lease. Only the SHA-256 hash of `leaseToken` is persisted, never the raw token.
+   */
+  async claimNext(
+    workerId: string,
+    provider: DeliveryProvider,
+    options?: { leaseMs?: number },
+  ): Promise<DeliveryLease | null> {
+    const cleanWorker = text(workerId, 'workerId', 120);
+    const cleanProvider = validateProvider(provider);
+    const leaseMs = validateLeaseMs(options?.leaseMs);
+    return this.tx(() => {
+      this.expireLeasesInTx();
+      const all = [...this.txState().docs.values()] as StoredDeliveryTask[];
+      if (all.some((doc) => doc.status === 'running' && doc.activeWorkerId === cleanWorker && doc.activeLeaseTokenHash)) {
+        return null;
+      }
+      const candidate = all
+        .reverse()
+        .find((doc) => doc.status === 'queued' && doc.provider === cleanProvider && doc.currentIteration < doc.maxIterations);
+      if (!candidate) return null;
+      const task = this.load(candidate.id);
+      const runId = `run-${randomUUID()}`;
+      const leaseToken = randomUUID();
+      const leaseExpiresAt = this.now() + leaseMs;
+      task.currentIteration += 1;
+      task.status = 'running';
+      task.waitReason = null;
+      task.activeWorkerId = cleanWorker;
+      task.activeRunId = runId;
+      task.activeLeaseExpiresAt = leaseExpiresAt;
+      task.activeLeaseTokenHash = sha256Hex(leaseToken);
+      const saved = this.save(task);
+      this.emit(saved.id, 'delivery.iteration_claimed', {
+        workerId: cleanWorker,
+        runId,
+        provider: cleanProvider,
+        iteration: saved.currentIteration,
+        leaseExpiresAt,
+      });
+      return { task: saved, runId, leaseToken, leaseExpiresAt };
+    });
+  }
+
+  /** Renews an active self-hosted worker lease, failing closed if expired, cancelled, or mismatched. */
+  async heartbeat(
+    id: string,
+    workerId: string,
+    runId: string,
+    leaseToken: string,
+    options?: { leaseMs?: number },
+  ): Promise<DeliveryTask> {
+    const cleanWorker = text(workerId, 'workerId', 120);
+    const cleanRun = text(runId, 'runId', 120);
+    const cleanToken = text(leaseToken, 'leaseToken', 200);
+    const leaseMs = validateLeaseMs(options?.leaseMs);
+    await this.expireLeases();
+    return this.tx(() => {
+      const task = this.load(id);
+      this.assertClaimedLeaseInTx(task, cleanWorker, cleanRun, cleanToken);
+      task.activeLeaseExpiresAt = this.now() + leaseMs;
+      return this.save(task);
+    });
+  }
+
+  /** Verifies that the caller still holds the active self-hosted lease (and expires stale leases). */
+  async verifyActiveLease(id: string, workerId: string, runId: string, leaseToken: string): Promise<DeliveryTask> {
+    const cleanWorker = text(workerId, 'workerId', 120);
+    const cleanRun = text(runId, 'runId', 120);
+    const cleanToken = text(leaseToken, 'leaseToken', 200);
+    await this.expireLeases();
+    return this.tx(() => {
+      const task = this.load(id);
+      this.assertClaimedLeaseInTx(task, cleanWorker, cleanRun, cleanToken);
+      return publicTask(task);
+    });
+  }
+
+  /**
+   * Completes the worker phase for a self-hosted claimed run, releasing its worker lease while keeping
+   * `activeRunId` intact so the independent verifier can verify the uploaded patch.
+   */
+  async completeClaimedWorker(
+    id: string,
+    input: {
+      workerId: string;
+      runId: string;
+      leaseToken: string;
+      summary?: string;
+      checkpointRef?: string;
+      conversationId?: string;
+    },
+  ): Promise<DeliveryTask> {
+    const cleanWorker = text(input.workerId, 'workerId', 120);
+    const cleanRun = text(input.runId, 'runId', 120);
+    const cleanToken = text(input.leaseToken, 'leaseToken', 200);
+    const cleanSummary = text(input.summary?.trim() || 'Self-hosted worker execution completed', 'worker summary', 4000);
+    let cleanConversationId: string | undefined;
+    if (input.conversationId !== undefined && input.conversationId !== '') {
+      const candidate = text(input.conversationId, 'conversationId', 200);
+      if (!CONVERSATION_ID_PATTERN.test(candidate)) {
+        throw new DomainError('Invalid conversationId', 400);
+      }
+      cleanConversationId = candidate;
+    }
+    await this.expireLeases();
+    return this.tx(() => {
+      const task = this.load(id);
+      this.assertClaimedLeaseInTx(task, cleanWorker, cleanRun, cleanToken);
+      clearLeaseFields(task);
+      task.latestWorkerSummary = cleanSummary;
+      if (input.checkpointRef?.trim()) {
+        task.latestCheckpointRef = normalizeRepoRelativePath(input.checkpointRef);
+      }
+      if (cleanConversationId) {
+        task.latestConversationId = cleanConversationId;
+        task.latestConversationWorkerId = cleanWorker;
+      }
+      task.waitReason = 'awaiting_independent_verification';
+      const saved = this.save(task);
+      this.emit(saved.id, 'delivery.worker_summary_recorded', {
+        runId: cleanRun,
+        workerId: cleanWorker,
+        iteration: saved.currentIteration,
+        summaryLength: cleanSummary.length,
+        ...(saved.latestCheckpointRef ? { checkpointRef: saved.latestCheckpointRef } : {}),
+        ...(cleanConversationId ? { conversationId: cleanConversationId } : {}),
+      });
+      return saved;
+    });
+  }
+
+  /** Fails a self-hosted claimed run cleanly on unrecoverable CLI/auth error while holding a valid lease. */
+  async failClaimedRun(
+    id: string,
+    workerId: string,
+    runId: string,
+    leaseToken: string,
+    reason: string,
+  ): Promise<DeliveryTask> {
+    const cleanWorker = text(workerId, 'workerId', 120);
+    const cleanRun = text(runId, 'runId', 120);
+    const cleanToken = text(leaseToken, 'leaseToken', 200);
+    const cleanReason = text(reason, 'reason', 2000);
+    await this.expireLeases();
+    return this.tx(() => {
+      const task = this.load(id);
+      this.assertClaimedLeaseInTx(task, cleanWorker, cleanRun, cleanToken);
+      clearLeaseFields(task);
+      task.status = 'failed';
+      task.waitReason = null;
+      task.failureReason = cleanReason;
+      task.activeRunId = null;
+      task.activeWorkerId = null;
+      const saved = this.save(task);
+      this.emit(saved.id, 'delivery.worker_failed', {
+        workerId: cleanWorker,
+        runId: cleanRun,
+        reason: cleanReason,
       });
       return saved;
     });
@@ -708,6 +954,7 @@ export class DeliveryStore {
         task.status = 'failed';
         task.activeRunId = null;
         task.activeWorkerId = null;
+        clearLeaseFields(task);
         task.waitReason = 'preflight_failed';
         task.failureReason = `Worker preflight failed: ${normalized.reason ?? 'CLI or tool readiness check failed'}`;
       }
@@ -730,7 +977,7 @@ export class DeliveryStore {
       return value as number;
     };
     if (!['completed', 'failed', 'timed_out', 'aborted'].includes(input.outcome)) throw new DomainError('Invalid usage outcome', 400);
-    if (!['codex_session_log', 'unavailable'].includes(input.source)) throw new DomainError('Invalid usage source', 400);
+    if (!['codex_session_log', 'agy_json', 'unavailable'].includes(input.source)) throw new DomainError('Invalid usage source', 400);
     const iteration = count(input.iteration, 'iteration');
     const durationMs = count(input.durationMs, 'durationMs');
     if (iteration === null || durationMs === null) throw new DomainError('iteration and durationMs are required', 400);
@@ -802,6 +1049,7 @@ export class DeliveryStore {
       task.latestCheckpointRef = cleanRef;
       task.activeRunId = null;
       task.activeWorkerId = null;
+      clearLeaseFields(task);
       if (task.spotRetriesUsed < task.spot.maxSpotRetries) {
         task.spotRetriesUsed += 1;
         // Rewind iteration counter because the interrupted attempt did not finish verification.
@@ -857,6 +1105,7 @@ export class DeliveryStore {
       task.latestAttestation = normalized;
       task.activeRunId = null;
       task.activeWorkerId = null;
+      clearLeaseFields(task);
 
       if (!normalized.acceptancePathsUnmodified) {
         task.status = 'failed';
@@ -868,7 +1117,7 @@ export class DeliveryStore {
       } else if (task.currentIteration < task.maxIterations) {
         // Failed verification feeds back into the next Ralph loop iteration.
         task.status = 'queued';
-        task.waitReason = 'queued_for_next_iteration';
+        task.waitReason = task.provider === 'agy' ? 'queued_for_self_hosted_worker' : 'queued_for_next_iteration';
       } else {
         task.status = 'failed';
         task.waitReason = null;
@@ -1080,6 +1329,7 @@ export class DeliveryStore {
       task.activeRunId = null;
       task.activeWorkerId = null;
       task.activeEcsTaskArn = null;
+      clearLeaseFields(task);
       const saved = this.save(task);
       this.emit(saved.id, 'delivery.orphaned_run_failed', { runId, reason: cleanReason });
       return saved;
@@ -1098,6 +1348,7 @@ export class DeliveryStore {
       task.cancelReason = cleanReason;
       task.activeRunId = null;
       task.activeWorkerId = null;
+      clearLeaseFields(task);
       const saved = this.save(task);
       this.emit(saved.id, 'delivery.cancelled', { reason: cleanReason });
       return saved;

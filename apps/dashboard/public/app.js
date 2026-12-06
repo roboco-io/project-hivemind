@@ -5,8 +5,8 @@ const statuses = {
   awaiting_execution_approval: '실행 승인 대기', queued: '배정 대기', running: '실행 중',
   awaiting_review: '결과 검토 대기', completed: '수락 완료', rejected: '반려', cancelled: '중단', failed: '실패'
 };
-const realProviders = new Set(['codex', 'claude']);
-const providerNames = { mock: '모의 워커', codex: 'Codex', claude: 'Claude Code' };
+const realProviders = new Set(['codex', 'claude', 'agy']);
+const providerNames = { mock: '모의 워커', codex: 'Codex', claude: 'Claude Code', agy: 'Antigravity (agy)' };
 const terminal = new Set(['completed', 'rejected', 'cancelled', 'failed']);
 const state = { tasks: [], workers: [], events: [], capabilities: null, cloudflare: null, providerSelection: { local: 'mock', cloudflare: 'codex' }, selectedId: null, creating: true, busy: false, refreshing: false, error: null };
 const processStatuses = { passed: '통과', failed: '실패', timed_out: '시간 초과', error: '실행 오류', not_run: '실행하지 않음' };
@@ -102,7 +102,7 @@ function renderProvider() {
   const capabilities = cloud ? state.capabilities?.cloudflare : state.capabilities;
   const providers = capabilities?.providers || [];
   const repository = capabilities?.repository;
-  const availableReal = Array.from(realProviders).filter(provider => providers.includes(provider) && repository);
+  const availableReal = Array.from(realProviders).filter(provider => providers.includes(provider) && repository && (!cloud || provider !== 'agy'));
   const allowed = cloud ? (availableReal.length ? availableReal : ['codex', 'claude']) : ['mock', ...availableReal];
   const signature = runtime + ':' + allowed.join(',');
   if (select.dataset.signature !== signature) {
@@ -119,7 +119,7 @@ function renderProvider() {
   const real = realProviders.has(select.value);
   $('create-route').textContent = select.value + ' / ' + runtime;
   $('create-repository').hidden = !real || !repository;
-  $('provider-help').textContent = cloud ? (cloudReady() ? '표시한 고정 커밋의 snapshot으로 원격 실행합니다. 등록 후 사람이 실행을 승인합니다.' : 'Cloudflare 연결을 사용할 수 없습니다. 서버의 원격 설정과 연결 상태를 확인하세요.') : !state.capabilities ? '실행 가능한 워커 설정을 확인하고 있습니다.' : real ? '표시한 고정 커밋으로 별도 worktree를 만듭니다. 등록 후 사람이 실행을 승인합니다.' : availableReal.length ? 'mock은 합성 결과를 만듭니다. 실제 변경과 테스트는 Codex 또는 Claude Code 워커를 선택하세요.' : '현재 모의 워커만 사용할 수 있습니다. 실제 실행은 서버의 저장소 설정과 선택한 제공자의 워커 연결이 필요합니다.';
+  $('provider-help').textContent = cloud ? (cloudReady() ? '표시한 고정 커밋의 snapshot으로 원격 실행합니다. 등록 후 사람이 실행을 승인합니다.' : 'Cloudflare 연결을 사용할 수 없습니다. 서버의 원격 설정과 연결 상태를 확인하세요.') : !state.capabilities ? '실행 가능한 워커 설정을 확인하고 있습니다.' : real ? '표시한 고정 커밋으로 별도 worktree를 만듭니다. 등록 후 사람이 실행을 승인합니다.' : availableReal.length ? 'mock은 합성 결과를 만듭니다. 실제 변경과 테스트는 Codex, Claude Code 또는 Antigravity (agy) 워커를 선택하세요.' : '현재 모의 워커만 사용할 수 있습니다. 실제 실행은 서버의 저장소 설정과 선택한 제공자의 워커 연결이 필요합니다.';
   const connection = cloudConnection();
   $('cloudflare-connection').textContent = 'Cloudflare · ' + (connection?.status === 'ready' ? '연결됨' : connection?.status === 'checking' ? '연결 확인 중' : '사용 불가') + (connection?.message ? ' · ' + connection.message : '') + (connection?.checkedAt ? ' · ' + date(connection.checkedAt) : '');
   if (real && repository) {

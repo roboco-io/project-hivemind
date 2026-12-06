@@ -74,7 +74,7 @@ test('rejects unsupported providers (e.g. gemini), main branch prefix, autoMerge
   try {
     await assert.rejects(
       () => store.create({ ...sampleInput(), provider: 'gemini' as never }),
-      /Only codex and claude providers/,
+      /Only codex, claude and agy providers/,
     );
     await assert.rejects(
       () => store.create({ ...sampleInput(), delivery: { ...sampleInput().delivery, branchPrefix: 'main/' } }),

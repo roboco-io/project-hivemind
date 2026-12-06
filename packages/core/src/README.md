@@ -58,12 +58,12 @@
 로컬 작업 (`store.ts`):
 
 - 상태를 바꾸는 연산은 `register`를 제외하고 `[store.ts:HiveStore.tx]`의 `BEGIN IMMEDIATE` 트랜잭션 안에서 실행한다. `register`는 트랜잭션 없이 `workers`에 쓰고, `create`는 입력 검증을 트랜잭션 밖에서 한다. 오류가 나면 `ROLLBACK`한다.
-- `[store.ts:HiveStore.create]`는 `runtime`이 `local`일 때만 작업을 만든다. `codex`와 `claude` 작업은 `repositoryId`, `baseCommit`, `testProfile`이 생성자에 전달된 `RepositoryPolicy`와 모두 같아야 한다. mock 작업은 저장소를 선택할 수 없고, 예산이 `ESTIMATE_MICROS` 이상이어야 한다.
+- `[store.ts:HiveStore.create]`는 `runtime`이 `local`일 때만 작업을 만든다. `codex`, `claude`, `agy` 작업은 `repositoryId`, `baseCommit`, `testProfile`이 생성자에 전달된 `RepositoryPolicy`와 모두 같아야 한다. mock 작업은 저장소를 선택할 수 없고, 예산이 `ESTIMATE_MICROS` 이상이어야 한다.
 - `[store.ts:HiveStore.decision]`은 `awaiting_execution_approval` 또는 `awaiting_review` 상태에서만 동작한다. `reject`는 `rejected`로, 실행 승인은 `queued`로, 검토 승인은 `completed`로 전이한다.
 - `[store.ts:HiveStore.claim]`은 lease를 30000ms로 설정한다. 이미 `running` 작업을 가진 워커에게는 새 작업을 주지 않는다. 워커의 `provider`, `runtime`, `repositoryId`가 작업과 맞아야 한다.
 - `[store.ts:HiveStore.running]`은 작업이 `running`이고, lease가 만료되지 않았고, `workerId`가 같고, `lease_token`이 `equalSecret` 비교를 통과할 때만 작업을 반환한다.
 - `[store.ts:HiveStore.expire]`는 lease가 만료된 `running` 작업을 `failed`로 바꾼다. 자동 재시도는 하지 않으며 요약에 수동 재제출이 필요하다고 기록한다.
-- `[store.ts:HiveStore.result]`에서 `codex`와 `claude` 작업의 `actualCostMicros`는 반드시 `null`이다. 실행 근거의 `repositoryId`, `baseCommit`, `tests.command`가 승인된 작업의 값과 같아야 한다. 근거가 `succeeded`인데 에이전트, 설정, 테스트 프로세스가 모두 통과하지 않았거나 `headCommit`이 `baseCommit`과 다르면 거부한다.
+- `[store.ts:HiveStore.result]`에서 `codex`, `claude`, `agy` 작업의 `actualCostMicros`는 반드시 `null`이다. 실행 근거의 `repositoryId`, `baseCommit`, `tests.command`가 승인된 작업의 값과 같아야 한다. 근거가 `succeeded`인데 에이전트, 설정, 테스트 프로세스가 모두 통과하지 않았거나 `headCommit`이 `baseCommit`과 다르면 거부한다.
 - `[store.ts:HiveStore.result]`에서 mock 작업은 실제 실행 근거를 포함할 수 없다. 비용이 `budgetMicros`를 넘으면 `failed`로 전이하고 `budget.exceeded` 이벤트를 남긴다.
 - `[store.ts:processStatus]`는 상태와 `exitCode`가 모순되면 거부한다. `passed`는 `exitCode`가 0이어야 하고, `failed`는 0이 아닌 값이어야 하고, `not_run`은 `null`이어야 한다.
 - `[store.ts:HiveStore.cancel]`은 `completed`, `rejected`, `cancelled`, `failed` 상태의 작업을 취소하지 않는다.

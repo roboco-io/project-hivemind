@@ -9,7 +9,8 @@
 - `[worker.ts:runOnce]` - 등록, 작업 가져오기, 실행, 보고를 한 번 수행한다. 작업을 처리했으면 `true`, 가져올 작업이 없으면 `false`를 반환한다.
 - `[worker.ts:WorkerConfig]` - `apiUrl`, `workerId`, `workerToken`, `fetchImpl`, `heartbeatMs`, `adapter`, `provider`, `repositoryId`.
 - `[config.ts:loadWorkerSettings]` - 환경 변수에서 `WorkerSettings`를 만든다.
-- `[config.ts:WorkerSettings]`, `[config.ts:LocalWorkerSettings]` - 워커 설정과 `codex`·`claude` 제공자용 로컬 실행 설정.
+- `[config.ts:WorkerSettings]`, `[config.ts:LocalWorkerSettings]`, `[config.ts:SelfHostedDeliverySettings]` - 워커 설정과 `codex`·`claude`·`agy` 제공자용 로컬·자체 호스팅 실행 설정.
+- `[delivery-worker.ts:runDeliveryOnce]`, `[delivery-worker.ts:createControlPlaneDeliveryArtifactsPort]` - 자체 호스팅 SW 전달 워커의 `/api/delivery/*` pull/claim, heartbeat, HTTP/SSM 아티팩트 중계, `agy` 실행과 완료/실패 보고.
 - `[main.ts]` - 실행 진입점. `--once` 인자가 있으면 한 번만 실행하고, 없으면 2초 간격으로 반복한다.
 
 `[config.ts:loadWorkerSettings]`가 읽는 환경 변수는 `HIVEMIND_PROVIDER`, `HIVEMIND_API_URL`, `HIVEMIND_WORKER_ID`, `HIVEMIND_WORKER_TOKEN`, `HIVEMIND_REPO_PATH`, `HIVEMIND_WORKTREE_ROOT`, `HIVEMIND_CODEX_BIN`, `HIVEMIND_CLAUDE_BIN`, `HIVEMIND_CODEX_MODEL`, `HIVEMIND_CLAUDE_MODEL`, `HIVEMIND_TEST_COMMAND`, `HIVEMIND_SETUP_COMMAND`, `HIVEMIND_CODEX_TIMEOUT_MS`, `HIVEMIND_CLAUDE_TIMEOUT_MS`, `HIVEMIND_TEST_TIMEOUT_MS`다. `mock`이면 `HIVEMIND_PROVIDER`, `HIVEMIND_API_URL`, `HIVEMIND_WORKER_ID`, `HIVEMIND_WORKER_TOKEN`만 읽는다. `codex`·`claude`이면 선택한 제공자의 `HIVEMIND_CODEX_*` 또는 `HIVEMIND_CLAUDE_*` 변수만 읽는다.
@@ -20,8 +21,8 @@
 
 ## Invariants
 
-- `HIVEMIND_PROVIDER`는 `mock`, `codex`, `claude` 중 하나여야 하고 기본값은 `mock`이다 `[config.ts:loadWorkerSettings]`.
-- `codex`·`claude` 워커는 `HIVEMIND_REPO_PATH`가 필요하다. `repositoryId`는 `local`로 고정된다.
+- `HIVEMIND_PROVIDER`는 `mock`, `codex`, `claude`, `agy` 중 하나여야 하고 기본값은 `mock`이다 `[config.ts:loadWorkerSettings]`. `HIVEMIND_WORKER_MODE`는 `local`(기본값) 또는 `delivery`다.
+- 로컬 모드의 `codex`·`claude`·`agy` 워커는 `HIVEMIND_REPO_PATH`가 필요하다. `repositoryId`는 `local`로 고정된다. `delivery` 모드는 고정 `git bundle`을 Control Plane/S3에서 받으므로 `HIVEMIND_REPO_PATH` 없이 동작한다.
 - 명령 환경 변수는 JSON argv 배열이어야 한다. 항목은 1-32개이고 각 항목은 비어 있지 않은 1000자 이하 문자열이다 `[config.ts:command]`.
 - 제한 시간은 1000-3600000 밀리초의 정수여야 한다 `[config.ts:timeout]`.
 - `mock`이 아닌 제공자는 어댑터가 설정되어 있어야 한다. 설정된 어댑터의 `provider`는 워커의 `provider`와 같아야 하고, 배정된 작업의 `provider`와도 같아야 한다 `[worker.ts:runOnce]`.

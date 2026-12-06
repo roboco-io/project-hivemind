@@ -60,11 +60,12 @@ function validateAgent(value: unknown, label: string): AgentRunEvidence {
   const usage = agent.usage === null ? null : object(agent.usage,'usage');
   return {status:processStatus(agent.status,code),exitCode:code,threadId:agent.threadId === null ? null : text(agent.threadId,'threadId',200),model:agent.model === null ? null : text(agent.model,'model',200),usage:usage === null ? null : {inputTokens:integer(usage.inputTokens,'inputTokens',0,Number.MAX_SAFE_INTEGER),cachedInputTokens:integer(usage.cachedInputTokens,'cachedInputTokens',0,Number.MAX_SAFE_INTEGER),outputTokens:integer(usage.outputTokens,'outputTokens',0,Number.MAX_SAFE_INTEGER)},stderr:boundedString(agent.stderr,`${label} stderr`,16000)};
 }
-function validateExecution(value: unknown, provider: 'codex' | 'claude'): ExecutionEvidence {
+function validateExecution(value: unknown, provider: 'codex' | 'claude' | 'agy'): ExecutionEvidence {
   const item = object(value,'execution evidence');
-  const other = provider === 'codex' ? 'claude' : 'codex';
-  if (!Object.hasOwn(item,provider) || Object.hasOwn(item,other)) throw new DomainError('Execution provider metadata does not match task',400);
-  const agent = validateAgent(item[provider],provider === 'codex' ? 'Codex' : 'Claude');
+  const others = (['codex','claude','agy'] as const).filter(name => name !== provider);
+  if (!Object.hasOwn(item,provider) || others.some(other => Object.hasOwn(item,other))) throw new DomainError('Execution provider metadata does not match task',400);
+  const label = provider === 'codex' ? 'Codex' : provider === 'claude' ? 'Claude' : 'Antigravity';
+  const agent = validateAgent(item[provider],label);
   const base = text(item.baseCommit,'baseCommit',40), head = text(item.headCommit,'headCommit',40);
   if (!/^[a-f0-9]{40}$/i.test(base) || !/^[a-f0-9]{40}$/i.test(head)) throw new DomainError('Invalid execution commit',400);
   if (!['succeeded','failed'].includes(String(item.status))) throw new DomainError('Invalid execution status',400);
@@ -119,7 +120,7 @@ export class HiveStore {
   create(input: CreateTask): Task {
     const title = text(input.title,'title',160), instructions = text(input.instructions,'instructions',12000);
     const budget = money(input.budgetMicros,'budget');
-    if (!['mock','codex','claude'].includes(input.provider) || input.runtime !== 'local') throw new DomainError('Only mock/local and configured codex/claude local workers are implemented',422);
+    if (!['mock','codex','claude','agy'].includes(input.provider) || input.runtime !== 'local') throw new DomainError('Only mock/local and configured codex/claude/agy local workers are implemented',422);
     const isReal = input.provider !== 'mock';
     if (isReal) {
       if (!this.repository) throw new DomainError('Agent repository is not configured or supported',422);
@@ -158,7 +159,7 @@ export class HiveStore {
   }
   register(id: string, provider: Provider = 'mock', runtime: Runtime = 'local', repositoryId?: string): Worker {
     id = text(id,'workerId',120);
-    if (!['mock','codex','claude'].includes(provider) || runtime !== 'local') throw new DomainError('Unsupported worker capability',422);
+    if (!['mock','codex','claude','agy'].includes(provider) || runtime !== 'local') throw new DomainError('Unsupported worker capability',422);
     if (provider !== 'mock' && (!this.repository || repositoryId !== this.repository.id)) throw new DomainError('Invalid agent worker repository',422);
     if (provider === 'mock' && repositoryId !== undefined) throw new DomainError('Mock worker cannot select a repository',400);
     const worker: Worker = {id,provider,runtime,lastSeenAt:this.timestamp(),...(repositoryId ? {repositoryId} : {})};

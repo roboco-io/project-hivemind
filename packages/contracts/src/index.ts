@@ -1,5 +1,5 @@
 export type TaskStatus = 'awaiting_execution_approval' | 'queued' | 'running' | 'awaiting_review' | 'completed' | 'rejected' | 'cancelled' | 'failed';
-export type Provider = 'mock' | 'codex' | 'claude';
+export type Provider = 'mock' | 'codex' | 'claude' | 'agy';
 export type Runtime = 'local' | 'ecs' | 'cloudflare';
 export interface CreateTask {
   title: string;
@@ -71,6 +71,7 @@ export interface ExecutionEvidence {
   tests: ProcessEvidence;
   codex?: AgentRunEvidence;
   claude?: AgentRunEvidence;
+  agy?: AgentRunEvidence;
 }
 export interface RepositoryPolicy {
   id: string;

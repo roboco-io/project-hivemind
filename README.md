@@ -261,7 +261,7 @@ HIVEMIND_PROVIDER=codex HIVEMIND_WORKER_ID=worker-codex-1 npm run worker
 준비 명령은 선택 사항이다. 새 worktree에는 원본의 `node_modules`를 공유하지 않으므로,
 의존성이 필요한 저장소에는 해당 저장소에 맞는 준비 명령을 지정한다.
 
-관제실에서 **실제 Codex 워커** 또는 **실제 Claude Code 워커**를 선택하면 저장소 이름, 고정 시작 커밋과 테스트 명령이 표시된다.
+관제실에서 **실제 Codex 워커**, **실제 Claude Code 워커** 또는 **실제 Antigravity (agy) 워커**를 선택하면 저장소 이름, 고정 시작 커밋과 테스트 명령이 표시된다.
 작업을 등록하고 실행을 승인하면 해당 제공자의 워커만 작업을 가져간다.
 선택한 CLI가 별도 worktree에서 파일을 변경하고, 공통 실행 계층이 준비·테스트와 diff 수집을 수행한다.
 결과 화면에서 실제 diff, worktree 경로, base/HEAD, 테스트 종료 코드와 출력을 확인한다.
@@ -306,6 +306,20 @@ Codex 워커와 Claude 워커를 함께 연결해도 각 워커는 자신의 제
 Claude는 파일 조회·편집만 수행한다. 준비·테스트는 기존 공통 워커가 따로 실행한다.
 종료 코드 0만으로 성공 처리하지 않으며 JSON 성공 상태, 권한 거절 여부와 테스트 결과를 함께 검사한다.
 실행 화면에는 Claude의 세션·모델·사용량을 표시하고 기존 Codex 기록도 그대로 조회한다.
+
+## 실제 Antigravity CLI (`agy`) 실행
+
+워커 호스트에서 직접 로그인한 공식 `agy` CLI(v1.5.25 확인)를 사용하는 로컬·자체 호스팅 워커를 지원한다.
+`GEMINI_API_KEY`, `AGY_ADC_AUTH` 기반 인증과 소비자 OAuth 토큰의 Secrets Manager/Fargate Spot 복사는 지원하지 않으며 코드에서 차단한다.
+
+```sh
+agy --version
+export HIVEMIND_REPO_PATH="/absolute/path/to/trusted/repository"
+export HIVEMIND_TEST_COMMAND='["npm","run","check"]'
+HIVEMIND_PROVIDER=agy HIVEMIND_WORKER_ID=worker-agy-1 npm run worker
+```
+
+AWS Control Plane의 SW 전달 작업(`/api/delivery/*`)을 HTTP/SSM 터널로 pull/claim해 실행하려면 `HIVEMIND_WORKER_MODE=delivery`를 지정한다. 자세한 절차와 보안 경계는 [Antigravity CLI 워커 안내](docs/agy-worker.md)를 따른다.
 
 ## 실행·보존 경계
 
@@ -370,7 +384,8 @@ HIVEMIND_WORKER_ID=worker-local-2 npm run worker
 | `HIVEMIND_OPERATOR_TOKEN` | `local-development-only` | 관제 조회·승인 권한 |
 | `HIVEMIND_WORKER_TOKEN` | `local-worker-only` | 워커 등록·실행 보고 권한 |
 | `HIVEMIND_API_URL` | `http://127.0.0.1:4310` | 워커가 연결할 중앙 API |
-| `HIVEMIND_PROVIDER` | `mock` | 워커 제공자 `mock`, `codex` 또는 `claude` |
+| `HIVEMIND_PROVIDER` | `mock` | 워커 제공자 `mock`, `codex`, `claude` 또는 `agy` |
+| `HIVEMIND_WORKER_MODE` | `local` | 워커 실행 모드 `local`(`/api/tasks/*`) 또는 `delivery`(자체 호스팅 `/api/delivery/*` pull/claim) |
 | `HIVEMIND_WORKER_ID` | 제공자별 로컬 ID | 같은 중앙에 연결하는 워커마다 고유 ID |
 | `HIVEMIND_REPO_PATH` | 미설정 | 서버·실제 워커의 신뢰하는 Git 저장소 루트 |
 | `HIVEMIND_TEST_COMMAND` | `["npm","run","check"]` | 서버·워커에 동일하게 설정하는 테스트 argv |
@@ -382,6 +397,12 @@ HIVEMIND_WORKER_ID=worker-local-2 npm run worker
 | `HIVEMIND_CLAUDE_BIN` | `claude` | Claude Code 실행 파일 |
 | `HIVEMIND_CLAUDE_MODEL` | 미설정 | 선택적 Claude 모델. 미설정이면 CLI 기본값 |
 | `HIVEMIND_CLAUDE_TIMEOUT_MS` | `600000` | Claude 실행 시간 제한 |
+| `HIVEMIND_AGY_BIN` | `agy` | Antigravity CLI 실행 파일 |
+| `HIVEMIND_AGY_MODEL` | 미설정 | 선택적 Antigravity 모델. 미설정이면 CLI 기본값 |
+| `HIVEMIND_AGY_MODE` | `accept-edits` | Antigravity 실행 모드(`accept-edits`, `auto`, `plan`) |
+| `HIVEMIND_AGY_OUTPUT_FORMAT` | `json` | Antigravity 출력 형식(`json` 또는 `stream-json`) |
+| `HIVEMIND_AGY_SANDBOX` | `true` | Antigravity `--sandbox` 활성화 여부 |
+| `HIVEMIND_AGY_TIMEOUT_MS` | `600000` | Antigravity 실행 시간 제한 |
 | `HIVEMIND_TEST_TIMEOUT_MS` | `120000` | 준비·테스트 명령별 시간 제한 |
 
 운영자 토큰을 바꾸면 관제실의 **관제 연결 설정**에도 같은 값을 입력한다.
@@ -422,6 +443,7 @@ npm run check
 - [실제 Codex 개발 계획](docs/plans/2026-11-09-codex-worktree.md)
 - [로컬 Codex worktree 결정](docs/adr/0006-local-codex-worktrees.md)
 - [Claude 워커와 공통 실행 결정](docs/adr/0007-claude-worker.md)
+- [Antigravity CLI (agy) 로컬·자체 호스팅 워커 안내](docs/agy-worker.md)
 - [로컬 컨테이너 실행](infra/README.md)
 - [자동 테스트와 실제 Codex 검증 결과](docs/verification.md)
 

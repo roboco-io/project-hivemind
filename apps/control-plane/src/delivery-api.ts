@@ -4,6 +4,7 @@ import type {
   CreateDeliveryTask,
   DeliveryModelUsage,
   DeliveryPreflightReport,
+  DeliveryProvider,
   DraftPrPublication,
   HumanDeliveryDecision,
   VerificationAttestation,
@@ -22,6 +23,23 @@ import {
 import { DomainError, equalSecret } from '../../../packages/core/src/store.js';
 import { authenticateRequest, getPrincipal, type HostAuthContext } from './auth.js';
 import type { DeliveryOrchestrator } from './delivery-orchestrator.js';
+
+const FORBIDDEN_CREDENTIAL_PATTERN = /(?:\bya29\.[A-Za-z0-9._-]{10,}|\bAIza[0-9A-Za-z_-]{20,}|\b1\/\/[0-9A-Za-z_-]{16,})/;
+
+function assertArtifactHasNoSecrets(content: string, secrets: readonly string[]): void {
+  for (const secret of secrets) {
+    if (secret && secret.length >= 8 && content.includes(secret)) {
+      throw new DomainError('Submitted artifact contains a protected token and was rejected', 400);
+    }
+  }
+  if (FORBIDDEN_CREDENTIAL_PATTERN.test(content)) {
+    throw new DomainError('Submitted artifact contains a provider credential pattern and was rejected', 400);
+  }
+}
+
+function headerValue(value: string | string[] | undefined): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
 
 export interface DeliveryApiOptions {
   store: DeliveryStore;
@@ -230,7 +248,7 @@ export function registerDeliveryRoutes(app: FastifyInstance, options: DeliveryAp
           ? `[자동 승인 · 정책 ${decision.policyVersion}] ${request.body.rationale.trim()}`
           : `[자동 승인 · 정책 ${decision.policyVersion}] ${decision.summary}`;
         updated = await store.approve(task.id, request.body.approvalFingerprint, reason);
-        if (orchestrator && updated.bundle?.s3Key) {
+        if (orchestrator && updated.bundle?.s3Key && updated.provider !== 'agy') {
           const dispatched = await orchestrator.dispatchWorker(updated.id, AbortSignal.timeout(30_000));
           updated = dispatched.task;
         }
@@ -265,7 +283,7 @@ export function registerDeliveryRoutes(app: FastifyInstance, options: DeliveryAp
           nowIso: new Date().toISOString(),
         }),
       );
-      if (orchestrator && approved.bundle?.s3Key) {
+      if (orchestrator && approved.bundle?.s3Key && approved.provider !== 'agy') {
         const dispatched = await orchestrator.dispatchWorker(approved.id, AbortSignal.timeout(30_000));
         console.log(
           JSON.stringify({
@@ -324,13 +342,164 @@ export function registerDeliveryRoutes(app: FastifyInstance, options: DeliveryAp
     },
   );
 
+  app.post<{ Body: { workerId: string; provider: DeliveryProvider; leaseMs?: number } }>(
+    '/api/delivery/workers/claim',
+    { onRequest: workerOnly, bodyLimit: 4096 },
+    async (request, reply) => {
+      const lease = await store.claimNext(request.body.workerId, request.body.provider, {
+        ...(request.body.leaseMs !== undefined ? { leaseMs: request.body.leaseMs } : {}),
+      });
+      return reply.type('application/json').send(lease === null ? 'null' : lease);
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { workerId: string; runId: string; leaseToken: string; leaseMs?: number } }>(
+    '/api/delivery/tasks/:id/heartbeat',
+    { onRequest: workerOnly, bodyLimit: 4096 },
+    async (request) =>
+      await store.heartbeat(
+        request.params.id,
+        request.body.workerId,
+        request.body.runId,
+        request.body.leaseToken,
+        { ...(request.body.leaseMs !== undefined ? { leaseMs: request.body.leaseMs } : {}) },
+      ),
+  );
+
+  app.post<{ Params: { id: string }; Body: { workerId: string; runId: string; leaseToken: string; reason: string } }>(
+    '/api/delivery/tasks/:id/worker-failed',
+    { onRequest: workerOnly, bodyLimit: 16384 },
+    async (request) =>
+      await store.failClaimedRun(
+        request.params.id,
+        request.body.workerId,
+        request.body.runId,
+        request.body.leaseToken,
+        request.body.reason,
+      ),
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { runId?: string } }>(
+    '/api/delivery/tasks/:id/bundle',
+    { onRequest: workerOnly },
+    async (request, reply) => {
+      if (!orchestrator) {
+        throw new DomainError('Delivery artifact relay is unavailable without an orchestrator', 503);
+      }
+      const runId = request.query.runId?.trim() ?? '';
+      let task = await store.get(request.params.id);
+      if (await store.hasActiveSelfHostedLease(task.id)) {
+        const workerId = headerValue(request.headers['x-hivemind-worker-id']);
+        const leaseToken = headerValue(request.headers['x-hivemind-lease-token']);
+        task = await store.verifyActiveLease(task.id, workerId, runId, leaseToken);
+      } else if (!runId || task.status !== 'running' || task.activeRunId !== runId) {
+        throw new DomainError('Active run mismatch for bundle download', 409);
+      }
+      const bytes = await orchestrator.getTaskBundleBytes(task, AbortSignal.timeout(60_000));
+      if (task.bundle?.bundleSha256) reply.header('x-hivemind-sha256', task.bundle.bundleSha256);
+      return reply.type('application/octet-stream').send(Buffer.from(bytes));
+    },
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { runId?: string } }>(
+    '/api/delivery/tasks/:id/checkpoint',
+    { onRequest: workerOnly },
+    async (request, reply) => {
+      if (!orchestrator) {
+        throw new DomainError('Delivery artifact relay is unavailable without an orchestrator', 503);
+      }
+      const runId = request.query.runId?.trim() ?? '';
+      let task = await store.get(request.params.id);
+      if (await store.hasActiveSelfHostedLease(task.id)) {
+        const workerId = headerValue(request.headers['x-hivemind-worker-id']);
+        const leaseToken = headerValue(request.headers['x-hivemind-lease-token']);
+        task = await store.verifyActiveLease(task.id, workerId, runId, leaseToken);
+      } else if (!runId || task.status !== 'running' || task.activeRunId !== runId) {
+        throw new DomainError('Active run mismatch for checkpoint download', 409);
+      }
+      const bytes = await orchestrator.getTaskCheckpointBytes(task, AbortSignal.timeout(30_000));
+      if (!bytes) throw new DomainError('No checkpoint available for this task', 404);
+      return reply.type('application/json').send(Buffer.from(bytes));
+    },
+  );
+
+  app.post<{
+    Params: { id: string };
+    Body: { workerId: string; runId: string; leaseToken: string; patch: string; patchSha256: string };
+  }>(
+    '/api/delivery/tasks/:id/patch',
+    { onRequest: workerOnly, bodyLimit: 2_000_000 },
+    async (request) => {
+      if (!orchestrator) {
+        throw new DomainError('Delivery artifact relay is unavailable without an orchestrator', 503);
+      }
+      const task = await store.verifyActiveLease(
+        request.params.id,
+        request.body.workerId,
+        request.body.runId,
+        request.body.leaseToken,
+      );
+      if (typeof request.body.patch !== 'string') {
+        throw new DomainError('Invalid patch payload', 400);
+      }
+      assertArtifactHasNoSecrets(
+        request.body.patch,
+        [operatorToken, workerToken, ...(agentToken ? [agentToken] : [])],
+      );
+      return await orchestrator.uploadWorkerPatch(
+        task.id,
+        request.body.runId,
+        request.body.patch,
+        request.body.patchSha256,
+        AbortSignal.timeout(60_000),
+      );
+    },
+  );
+
+  app.post<{
+    Params: { id: string };
+    Body: { workerId: string; runId: string; leaseToken: string; checkpoint: string };
+  }>(
+    '/api/delivery/tasks/:id/checkpoint',
+    { onRequest: workerOnly, bodyLimit: 2_000_000 },
+    async (request) => {
+      if (!orchestrator) {
+        throw new DomainError('Delivery artifact relay is unavailable without an orchestrator', 503);
+      }
+      const task = await store.verifyActiveLease(
+        request.params.id,
+        request.body.workerId,
+        request.body.runId,
+        request.body.leaseToken,
+      );
+      if (typeof request.body.checkpoint !== 'string') {
+        throw new DomainError('Invalid checkpoint payload', 400);
+      }
+      assertArtifactHasNoSecrets(
+        request.body.checkpoint,
+        [operatorToken, workerToken, ...(agentToken ? [agentToken] : [])],
+      );
+      return await orchestrator.uploadWorkerCheckpoint(
+        task.id,
+        request.body.runId,
+        request.body.checkpoint,
+        AbortSignal.timeout(60_000),
+      );
+    },
+  );
+
   app.get<{ Params: { id: string }; Querystring: { runId?: string } }>(
     '/api/delivery/tasks/:id/worker-spec',
     { onRequest: workerOnly },
     async (request) => {
-      const task = await store.get(request.params.id);
-      const runId = request.query.runId?.trim();
-      if (!runId || task.status !== 'running' || task.activeRunId !== runId) {
+      const runId = request.query.runId?.trim() ?? '';
+      let task = await store.get(request.params.id);
+      let workerId: string | undefined;
+      if (await store.hasActiveSelfHostedLease(task.id)) {
+        workerId = headerValue(request.headers['x-hivemind-worker-id']);
+        const leaseToken = headerValue(request.headers['x-hivemind-lease-token']);
+        task = await store.verifyActiveLease(task.id, workerId, runId, leaseToken);
+      } else if (!runId || task.status !== 'running' || task.activeRunId !== runId) {
         throw new DomainError('Active run mismatch for worker spec', 409);
       }
       return {
@@ -349,6 +518,11 @@ export function registerDeliveryRoutes(app: FastifyInstance, options: DeliveryAp
           task.latestAttestation && !task.latestAttestation.checksPassed
             ? task.latestAttestation.summary
             : null,
+        ...(workerId && task.latestConversationId && task.latestConversationWorkerId === workerId
+          ? { priorConversationId: task.latestConversationId }
+          : { priorConversationId: null }),
+        ...(task.bundle ? { bundle: task.bundle } : {}),
+        ...(task.latestCheckpointRef ? { latestCheckpointRef: task.latestCheckpointRef } : {}),
       };
     },
   );
@@ -389,22 +563,42 @@ export function registerDeliveryRoutes(app: FastifyInstance, options: DeliveryAp
 
   app.post<{
     Params: { id: string };
-    Body: { runId: string; patchS3Key: string; patchSha256: string; summary?: string; checkpointS3Key?: string };
+    Body: {
+      runId: string;
+      patchS3Key: string;
+      patchSha256: string;
+      summary?: string;
+      checkpointS3Key?: string;
+      workerId?: string;
+      leaseToken?: string;
+      conversationId?: string;
+    };
   }>(
     '/api/delivery/tasks/:id/worker-completed',
     { onRequest: workerOnly, bodyLimit: 32768 },
     async (request) => {
       const task = await store.get(request.params.id);
-      if (task.status !== 'running' || task.activeRunId !== request.body.runId) {
-        throw new DomainError('Active run mismatch for worker completion', 409);
-      }
-      if (request.body.summary?.trim() || request.body.checkpointS3Key?.trim()) {
-        await store.recordWorkerSummary(
-          task.id,
-          request.body.runId,
-          request.body.summary?.trim() || 'Worker execution completed',
-          request.body.checkpointS3Key,
-        );
+      if (await store.hasActiveSelfHostedLease(task.id)) {
+        await store.completeClaimedWorker(task.id, {
+          workerId: String(request.body.workerId ?? ''),
+          runId: String(request.body.runId ?? ''),
+          leaseToken: String(request.body.leaseToken ?? ''),
+          ...(request.body.summary !== undefined ? { summary: request.body.summary } : {}),
+          ...(request.body.checkpointS3Key !== undefined ? { checkpointRef: request.body.checkpointS3Key } : {}),
+          ...(request.body.conversationId !== undefined ? { conversationId: request.body.conversationId } : {}),
+        });
+      } else {
+        if (task.status !== 'running' || task.activeRunId !== request.body.runId) {
+          throw new DomainError('Active run mismatch for worker completion', 409);
+        }
+        if (request.body.summary?.trim() || request.body.checkpointS3Key?.trim()) {
+          await store.recordWorkerSummary(
+            task.id,
+            request.body.runId,
+            request.body.summary?.trim() || 'Worker execution completed',
+            request.body.checkpointS3Key,
+          );
+        }
       }
       if (!orchestrator) {
         return { ok: true, task: await store.get(task.id) };

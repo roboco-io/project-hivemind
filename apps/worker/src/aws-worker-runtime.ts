@@ -45,6 +45,8 @@ export interface RunAwsWorkerOptions {
   control: AwsWorkerControlPort;
   executor: AwsWorkerExecutor;
   spotSignal?: AbortSignal;
+  /** Non-Spot cancellation signal (e.g. heartbeat rejection or SIGINT on a self-hosted worker). */
+  abortSignal?: AbortSignal;
   spotFlushTimeoutMs?: number;
   workRoot?: string;
   /** Secret values that must never appear in an uploaded patch or checkpoint (tokens given to the model). */
@@ -144,10 +146,18 @@ export async function runAwsWorkerOnce(options: RunAwsWorkerOptions): Promise<Aw
     spotInterrupted = true;
     workController.abort(new Error('Fargate Spot SIGTERM'));
   };
+  const onAbort = () => {
+    workController.abort(options.abortSignal?.reason ?? new Error('Worker execution aborted'));
+  };
   if (options.spotSignal?.aborted) {
     onSpot();
   } else {
     options.spotSignal?.addEventListener('abort', onSpot, { once: true });
+  }
+  if (options.abortSignal?.aborted) {
+    onAbort();
+  } else {
+    options.abortSignal?.addEventListener('abort', onAbort, { once: true });
   }
 
   try {
@@ -258,6 +268,7 @@ export async function runAwsWorkerOnce(options: RunAwsWorkerOptions): Promise<Aw
     };
   } finally {
     options.spotSignal?.removeEventListener('abort', onSpot);
+    options.abortSignal?.removeEventListener('abort', onAbort);
     await rm(scratch, { recursive: true, force: true });
   }
 }

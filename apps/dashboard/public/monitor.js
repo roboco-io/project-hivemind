@@ -125,6 +125,7 @@
     awaiting_draft_pr_publication: 'Draft PR 게시를 기다립니다.',
     spot_interrupted_requeued: '스팟 중단 후 재실행을 대기하고 있습니다.',
     queued_for_next_iteration: '다음 Ralph 루프 반복을 대기하고 있습니다.',
+    queued_for_self_hosted_worker: '자체 호스팅 워커(agy 등)의 pull/claim을 대기하고 있습니다.',
     preflight_failed: '워커 프리플라이트 검사에서 실패했습니다.',
   };
   const MODE_LABEL = {

@@ -86,7 +86,7 @@ export async function materializeProviderAuth(
   authRoot: string,
 ): Promise<MaterializedProviderAuth> {
   if (provider !== 'codex' && provider !== 'claude') {
-    throw new Error('AWS worker supports only codex or claude providers');
+    throw new Error('AWS Fargate worker supports only codex or claude providers; agy must run on a locally logged-in self-hosted worker');
   }
   const bundle = parseSealedModelAuthBundle(secretString);
   await mkdir(authRoot, { recursive: true, mode: 0o700 });

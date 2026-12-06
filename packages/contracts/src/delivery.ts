@@ -1,7 +1,7 @@
 import type { ApprovalDecisionRecord } from './approval-policy.js';
 import type { RegionPlacementDecision, RegionRoutingPolicy } from './multi-region.js';
 
-export type DeliveryProvider = 'codex' | 'claude';
+export type DeliveryProvider = 'codex' | 'claude' | 'agy';
 
 export interface AcceptanceTestFile {
   path: string;
@@ -79,8 +79,8 @@ export interface DeliveryModelUsage {
   cacheWriteInputTokens: number | null;
   outputTokens: number | null;
   reasoningOutputTokens: number | null;
-  /** Where the counts came from: the codex session log, or nothing (provider without a usage report). */
-  source: 'codex_session_log' | 'unavailable';
+  /** Where the counts came from: codex session log, agy JSON output, or nothing (provider without a usage report). */
+  source: 'codex_session_log' | 'agy_json' | 'unavailable';
   durationMs: number;
   recordedAt: string;
 }
@@ -209,9 +209,15 @@ export interface DeliveryTask {
   spotRetriesUsed: number;
   activeRunId: string | null;
   activeWorkerId: string | null;
+  /** Expiration epoch ms for a self-hosted worker pull/claim lease, when claimed over HTTP/SSM. */
+  activeLeaseExpiresAt?: number | null;
   /** ECS task (worker or verifier) currently executing `activeRunId`. Absent on tasks created before this field. */
   activeEcsTaskArn?: string | null;
   latestCheckpointRef: string | null;
+  /** Last conversation/session ID reported by a self-hosted worker (e.g. `agy --conversation`) for same-host resume. */
+  latestConversationId?: string | null;
+  /** Worker ID that produced `latestConversationId`, ensuring `--conversation` only resumes on the originating host. */
+  latestConversationWorkerId?: string | null;
   latestWorkerSummary: string | null;
   spotInterruptions: SpotInterruptionRecord[];
   attestations: VerificationAttestation[];
@@ -236,4 +242,11 @@ export interface DeliveryEvent {
   type: string;
   at: string;
   data: Record<string, unknown>;
+}
+
+export interface DeliveryLease {
+  task: DeliveryTask;
+  runId: string;
+  leaseToken: string;
+  leaseExpiresAt: number;
 }

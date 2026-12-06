@@ -83,7 +83,7 @@ test('capabilities reveal allowed pinned repository only to operator',async t=>{
  const app=buildApp({repository}); t.after(()=>app.close());
  assert.equal((await app.inject('/api/capabilities')).statusCode,401);
  const response=await app.inject({url:'/api/capabilities',headers:operator});
- assert.equal(response.statusCode,200); assert.deepEqual(response.json(),{providers:['mock','codex','claude'],repository});
+ assert.equal(response.statusCode,200); assert.deepEqual(response.json(),{providers:['mock','codex','claude','agy'],repository});
 });
 
 test('HTTP Codex routing and results preserve real evidence and null cost',async t=>{

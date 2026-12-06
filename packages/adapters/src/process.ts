@@ -12,7 +12,7 @@ export interface ProcessOptions {
   onStdout?: (chunk: Buffer) => void;
 }
 
-export function processEnvironment(home: string, mode: boolean | 'claude' = false): NodeJS.ProcessEnv {
+export function processEnvironment(home: string, mode: boolean | 'claude' | 'agy' = false): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, CI: '1', TERM: 'dumb' };
   for (const key of ['PATH','TMPDIR','TMP','TEMP','SystemRoot','WINDIR','LANG','LC_ALL']) {
     if (process.env[key] !== undefined) environment[key] = process.env[key];
@@ -23,6 +23,10 @@ export function processEnvironment(home: string, mode: boolean | 'claude' = fals
   }
   // Native macOS Claude account selection needs the non-secret user name.
   if (mode === 'claude') for (const key of ['USER','CLAUDE_CONFIG_DIR','CLAUDE_CODE_OAUTH_TOKEN','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','SSL_CERT_FILE','SSL_CERT_DIR']) {
+    if (process.env[key] !== undefined) environment[key] = process.env[key];
+  }
+  // Antigravity CLI uses the host's own logged-in session under HOME/XDG dirs; API-key/ADC env vars are never forwarded.
+  if (mode === 'agy') for (const key of ['USER','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME','XDG_STATE_HOME','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','SSL_CERT_FILE','SSL_CERT_DIR']) {
     if (process.env[key] !== undefined) environment[key] = process.env[key];
   }
   environment.GIT_CONFIG_GLOBAL = '/dev/null';

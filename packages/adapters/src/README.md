@@ -8,9 +8,10 @@
 
 ## Interface
 
-- `[index.ts:getAdapter]`: `provider`에 맞는 `AgentAdapter`를 반환한다. `mock`은 옵션 없이 동작한다. `codex`와 `claude`는 옵션이 없으면 오류를 던진다.
+- `[index.ts:getAdapter]`: `provider`에 맞는 `AgentAdapter`를 반환한다. `mock`은 옵션 없이 동작한다. `codex`, `claude`, `agy`는 옵션이 없으면 오류를 던진다.
 - `[codex.ts:CodexOptions]`, `[codex.ts:createCodexAdapter]`: `codex exec --json`을 실행하고 JSON Lines 이벤트를 읽는 어댑터.
 - `[claude.ts:ClaudeOptions]`, `[claude.ts:createClaudeAdapter]`: `claude --print --output-format json`을 실행하고 결과 객체를 읽는 어댑터.
+- `[agy.ts:AgyOptions]`, `[agy.ts:createAgyAdapter]`, `[agy.ts:invokeAgyCli]`, `[agy.ts:buildAgyCommand]`, `[agy.ts:redactAgyOutput]`: 공식 `agy -p --output-format json|stream-json --mode ... --sandbox`를 실행하고 결과·사용량·대화 ID를 수집하며 토큰/자격을 가리는 어댑터.
 - `[local-execution.ts:LocalExecutionOptions]`: `repositoryPath`, `worktreeRoot`, `repositoryId`, `model`, `testCommand`, `setupCommand`, `timeoutMs`, `testTimeoutMs`.
 - `[local-execution.ts:AgentInvocation]`, `[local-execution.ts:LocalProvider]`, `[local-execution.ts:InvokeAgent]`: 에이전트 호출 결과와 호출 함수의 타입.
 - `[local-execution.ts:taskPrompt]`: 작업 제목과 지시를 에이전트 프롬프트로 만든다.
@@ -56,7 +57,7 @@
 
 - `[process.ts:runProcess]`는 `shell: false`로 실행한다. 타임아웃이나 중단 신호를 받으면 프로세스 그룹에 `SIGTERM`을 보내고, 2000ms 뒤에도 살아 있으면 `SIGKILL`을 보낸다. 명령이 끝난 뒤에도 남은 프로세스 그룹을 정리한다.
 - `[process.ts:runProcess]`는 출력을 `maxOutputBytes`(기본값 16000)까지만 보관하고, 넘으면 `truncated`를 `true`로 둔다.
-- `[process.ts:processEnvironment]`는 `HOME`을 전달받은 경로로 바꾸고 `PATH` 등 허용한 변수만 넘긴다. `mode`가 `true`이면 Codex 인증 관련 변수만, `'claude'`이면 Claude 인증 관련 변수만 추가한다. 두 제공자의 인증 변수를 같은 프로세스에 함께 넘기지 않는다. Git 전역 설정과 시스템 설정은 `/dev/null`로 막는다.
+- `[process.ts:processEnvironment]`는 `HOME`을 전달받은 경로로 바꾸고 `PATH` 등 허용한 변수만 넘긴다. `mode`가 `true`이면 Codex 인증 관련 변수만, `'claude'`이면 Claude 인증 관련 변수만, `'agy'`이면 호스트 로그인 세션에 필요한 비비밀 변수(`USER`, `XDG_*`, 프록시)만 추가하고 `GEMINI_API_KEY`·`AGY_ADC_AUTH`·타 제공자 자격을 전달하지 않는다. Git 전역 설정과 시스템 설정은 `/dev/null`로 막는다.
 - `[workspace.ts:createWorkspace]`는 `runId`가 `^[A-Za-z0-9_-]{1,120}$`에 맞지 않거나 `baseCommit`이 16진수 40자가 아니면 거부한다. 같은 경로의 worktree가 이미 있으면 재사용하지 않고 오류를 던진다. `repositoryPath`는 Git 루트여야 한다.
 - `[workspace.ts:git]`과 Cloudflare 포트의 Git 호출은 모두 `core.hooksPath=/dev/null`과 `core.fsmonitor=false`를 지정한다. 저장소의 Git 훅은 실행하지 않는다.
 - `[workspace.ts:collectWorkspaceDiff]`는 임시 `GIT_INDEX_FILE`을 써서 diff를 만든다. worktree의 실제 인덱스는 바꾸지 않는다. diff는 180000자로 자른다.
