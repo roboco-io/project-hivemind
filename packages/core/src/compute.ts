@@ -4,14 +4,17 @@ import {
   COMPUTE_WORKLOAD_KINDS,
   type ComputeArtifactFile,
   type ComputeArtifactReceipt,
+  type ComputeCheckpointReceipt,
   type ComputeEvent,
   type ComputeInputFile,
   type ComputeInputSpec,
+  type ComputeInstanceAttempt,
   type ComputeInstanceState,
   type ComputeJob,
   type ComputeJobStatus,
   type ComputeLedgerSummary,
   type ComputePlacementPlan,
+  type ComputePromotedCheckpoint,
   type ComputeReleaseAttestation,
   type ComputeReleaseAttestationSource,
   type ComputeReleaseDecision,
@@ -25,6 +28,10 @@ import {
   type ProjectComputeLedgerSummary,
   type SubmitComputeReleaseAttestation,
 } from '../../contracts/src/compute.js';
+import {
+  MIN_REPLACEMENT_LIFETIME_MS,
+  minimumReplacementCostMicros,
+} from './compute-guard-settlement.js';
 import {
   SqliteComputeRepository,
   type ComputeEventDraft,
@@ -217,6 +224,141 @@ export function computeArtifactManifestDigest(files: ComputeArtifactFile[]): str
   return sha256Hex(JSON.stringify({ version: 1, files: normalized }));
 }
 
+export function computeCheckpointPrefix(jobId: string, attempt: number): string {
+  const cleanJobId = normalizeRelativePath(jobId, 'jobId');
+  if (cleanJobId.includes('/')) {
+    throw new DomainError(`Invalid jobId for checkpoint prefix: ${jobId}`, 400);
+  }
+  if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt > 100) {
+    throw new DomainError(`Invalid checkpoint attempt number: ${attempt}`, 400);
+  }
+  return `checkpoints/${cleanJobId}/attempt-${attempt}`;
+}
+
+export function validateComputeCheckpointReceipt(
+  raw: unknown,
+  expectedJobId: string,
+  expectedPrefix: string,
+): ComputeCheckpointReceipt {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new DomainError('Checkpoint receipt must be an object', 400);
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec.version !== 1) {
+    throw new DomainError('Checkpoint receipt version must be 1', 409);
+  }
+  const jobId = text(rec.jobId, 'checkpoint.jobId', 128);
+  if (jobId !== expectedJobId) {
+    throw new DomainError('Checkpoint receipt jobId mismatch', 409);
+  }
+  const s3Prefix = normalizeRelativePath(String(rec.s3Prefix ?? ''), 'checkpoint.s3Prefix');
+  const cleanExpectedPrefix = normalizeRelativePath(expectedPrefix, 'expectedPrefix');
+  if (s3Prefix !== cleanExpectedPrefix) {
+    throw new DomainError('Checkpoint receipt s3Prefix mismatch', 409);
+  }
+  if (typeof rec.sequence !== 'number' || !Number.isSafeInteger(rec.sequence) || rec.sequence < 1 || rec.sequence > 1_000_000) {
+    throw new DomainError('Checkpoint receipt sequence must be an integer between 1 and 1000000', 400);
+  }
+  const s3Bucket = text(rec.s3Bucket, 'checkpoint.s3Bucket', 128);
+  const recordedAt = text(rec.recordedAt, 'checkpoint.recordedAt', 64);
+  if (Number.isNaN(Date.parse(recordedAt))) {
+    throw new DomainError('Checkpoint receipt recordedAt must be an ISO timestamp', 400);
+  }
+  const filesRaw = rec.files as ComputeArtifactFile[];
+  const expectedDigest = computeArtifactManifestDigest(filesRaw);
+  const submittedDigest = text(rec.manifestDigest, 'checkpoint.manifestDigest', 64).toLowerCase();
+  if (submittedDigest !== expectedDigest) {
+    throw new DomainError('Checkpoint receipt manifestDigest does not match file SHA-256 hashes', 409);
+  }
+  const files: ComputeArtifactFile[] = filesRaw
+    .map((f) => ({
+      path: normalizeRelativePath(f.path, 'checkpoint file path'),
+      sha256: f.sha256.toLowerCase(),
+      sizeBytes: f.sizeBytes,
+    }))
+    .sort(byPathCodeUnits);
+
+  let metadata: Record<string, number | string | boolean> | undefined;
+  if (rec.metadata !== undefined) {
+    if (!rec.metadata || typeof rec.metadata !== 'object' || Array.isArray(rec.metadata)) {
+      throw new DomainError('Checkpoint receipt metadata must be an object', 400);
+    }
+    const entries = Object.entries(rec.metadata as Record<string, unknown>);
+    if (entries.length > 32) {
+      throw new DomainError('Checkpoint receipt metadata allows at most 32 entries', 400);
+    }
+    metadata = {};
+    for (const [k, v] of entries) {
+      const key = text(k, 'checkpoint.metadata key', 64);
+      if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+        metadata[key] = v;
+      } else if (typeof v === 'string') {
+        metadata[key] = text(v, `checkpoint.metadata.${key}`, 256);
+      } else {
+        throw new DomainError(`Invalid checkpoint metadata value for ${key}`, 400);
+      }
+    }
+  }
+
+  let attempt: number | undefined;
+  if (rec.attempt !== undefined) {
+    if (typeof rec.attempt !== 'number' || !Number.isSafeInteger(rec.attempt) || rec.attempt < 1 || rec.attempt > 100) {
+      throw new DomainError('Invalid checkpoint.attempt', 400);
+    }
+    attempt = rec.attempt;
+  }
+  let instanceId: string | undefined;
+  if (rec.instanceId !== undefined) {
+    const cleanInstanceId = text(rec.instanceId, 'checkpoint.instanceId', 32).toLowerCase();
+    if (!INSTANCE_ID_PATTERN.test(cleanInstanceId)) {
+      throw new DomainError(`Invalid checkpoint.instanceId: ${String(rec.instanceId)}`, 400);
+    }
+    instanceId = cleanInstanceId;
+  }
+
+  return {
+    version: 1,
+    jobId,
+    ...(attempt !== undefined ? { attempt } : {}),
+    ...(instanceId !== undefined ? { instanceId } : {}),
+    sequence: rec.sequence,
+    s3Bucket,
+    s3Prefix,
+    manifestDigest: expectedDigest,
+    files,
+    ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
+    recordedAt,
+  };
+}
+
+export function computeRemainingSpotBudgets(job: ComputeJob): {
+  priorRuntimeMs: number;
+  remainingLifetimeMs: number;
+  priorCostMicros: number;
+  remainingCostMicros: number;
+  minReplacementCostMicros: number;
+} {
+  const history = job.instanceHistory ?? [];
+  const priorRuntimeMs = history.reduce((sum, entry) => {
+    const launched = Date.parse(entry.launchedAt);
+    const ended = Date.parse(entry.endedAt);
+    const elapsed = Number.isFinite(launched) && Number.isFinite(ended) && ended >= launched
+      ? ended - launched
+      : entry.instanceSeconds * 1000;
+    return sum + Math.max(0, elapsed);
+  }, 0);
+  const remainingLifetimeMs = Math.max(0, job.compute.maxLifetimeMs - priorRuntimeMs);
+  const priorCostMicros = job.cost.priorAttemptsCostMicros ?? 0;
+  const remainingCostMicros = Math.max(0, job.cost.reservedMicros - priorCostMicros);
+  return {
+    priorRuntimeMs,
+    remainingLifetimeMs,
+    priorCostMicros,
+    remainingCostMicros,
+    minReplacementCostMicros: minimumReplacementCostMicros(job.compute.maxHourlyPriceUsd),
+  };
+}
+
 export function validateComputeSpec(
   spec: CreateComputeJob['compute'],
   workloadId?: string,
@@ -358,9 +500,10 @@ export function validateComputeSpec(
   if (
     artifactSegments.includes('inputs') ||
     artifactSegments.includes('verifier-inputs') ||
-    s3ArtifactPrefix.startsWith('staging/')
+    s3ArtifactPrefix.startsWith('staging/') ||
+    s3ArtifactPrefix.startsWith('checkpoints/')
   ) {
-    throw new DomainError('compute.s3ArtifactPrefix must not overlap inputs/, verifier-inputs/, or staging/', 400);
+    throw new DomainError('compute.s3ArtifactPrefix must not overlap inputs/, verifier-inputs/, staging/, or checkpoints/', 400);
   }
   const allowedPrefixes =
     options.allowedS3Prefixes && options.allowedS3Prefixes.length > 0
@@ -407,6 +550,15 @@ export function validateComputeSpec(
   if (spec.rootVolumeGb !== undefined && (!Number.isSafeInteger(spec.rootVolumeGb) || spec.rootVolumeGb < 8 || spec.rootVolumeGb > 2000)) {
     throw new DomainError('compute.rootVolumeGb must be an integer between 8 and 2000', 400);
   }
+  let maxSpotRetries: number | undefined;
+  if (spec.maxSpotRetries !== undefined) {
+    if (!Number.isSafeInteger(spec.maxSpotRetries) || spec.maxSpotRetries < 0 || spec.maxSpotRetries > 10) {
+      throw new DomainError('compute.maxSpotRetries must be an integer between 0 and 10', 400);
+    }
+    if (spec.maxSpotRetries > 0) {
+      maxSpotRetries = spec.maxSpotRetries;
+    }
+  }
 
   return {
     region,
@@ -426,6 +578,7 @@ export function validateComputeSpec(
     ...(instanceProfileArn ? { instanceProfileArn } : {}),
     ...(userDataScript !== undefined ? { userDataScript } : {}),
     ...(spec.rootVolumeGb !== undefined ? { rootVolumeGb: spec.rootVolumeGb } : {}),
+    ...(maxSpotRetries !== undefined ? { maxSpotRetries } : {}),
     s3ArtifactPrefix,
     ...(inputs ? { inputs } : {}),
     ...(verifierInputs ? { verifierInputs } : {}),
@@ -511,6 +664,9 @@ export function computeJobApprovalFingerprint(spec: {
         s3ArtifactPrefix: spec.compute.s3ArtifactPrefix,
         userDataSha256: spec.compute.userDataScript ? sha256Hex(spec.compute.userDataScript) : null,
         ...(spec.compute.rootVolumeGb !== undefined ? { rootVolumeGb: spec.compute.rootVolumeGb } : {}),
+        ...(spec.compute.maxSpotRetries !== undefined && spec.compute.maxSpotRetries > 0
+          ? { maxSpotRetries: spec.compute.maxSpotRetries }
+          : {}),
         ...(spec.compute.inputs
           ? { inputsS3Prefix: spec.compute.inputs.s3Prefix, inputsDigest: spec.compute.inputs.digest }
           : {}),
@@ -768,8 +924,9 @@ export class ComputeStore {
   async listDueWakeJobs(nowMs = this.now()): Promise<ComputeJob[]> {
     return (await this.list()).filter((job) => {
       const needsWake = job.status === 'running';
+      const needsSpotRelaunch = job.status === 'queued' && (job.spotRetryCount ?? 0) > 0 && !job.instance;
       const needsCostSettlement = Boolean(job.instance && job.cost.settledMicros === null && !TERMINAL_STATUSES.has(job.status));
-      if (!needsWake && !needsCostSettlement) return false;
+      if (!needsWake && !needsSpotRelaunch && !needsCostSettlement) return false;
       const wakeDue = job.nextWakeAt ? Date.parse(job.nextWakeAt) <= nowMs : true;
       const ttlDue = job.instance?.expiresAt ? Date.parse(job.instance.expiresAt) <= nowMs : false;
       return wakeDue || ttlDue;
@@ -858,6 +1015,9 @@ export class ComputeStore {
           settledAt: null,
         },
         instance: null,
+        spotRetryCount: 0,
+        latestCheckpoint: null,
+        instanceHistory: [],
         nextWakeAt: null,
         receipt: null,
         releaseAttestation: null,
@@ -1009,6 +1169,7 @@ export class ComputeStore {
   async recordInstanceLaunched(
     id: string,
     input: {
+      attempt?: number;
       region: string;
       availabilityZone: string | null;
       instanceId: string;
@@ -1027,8 +1188,13 @@ export class ComputeStore {
       if (!INSTANCE_ID_PATTERN.test(instanceId)) {
         throw new DomainError(`Invalid EC2 instanceId: ${input.instanceId}`, 400);
       }
+      const attempt = input.attempt ?? (job.instanceHistory?.length ?? 0) + 1;
+      if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt > 100) {
+        throw new DomainError(`Invalid compute attempt number: ${attempt}`, 400);
+      }
       const launchedAt = this.timestamp();
       const instance: ComputeInstanceState = {
+        attempt,
         region: text(input.region, 'region', 32).toLowerCase(),
         availabilityZone: input.availabilityZone ? text(input.availabilityZone, 'availabilityZone', 32) : null,
         instanceId,
@@ -1050,16 +1216,255 @@ export class ComputeStore {
         'compute.instance_launched',
         {
           projectId: saved.projectId,
+          attempt,
           region: instance.region,
           availabilityZone: instance.availabilityZone,
           instanceId: instance.instanceId,
           instanceType: instance.instanceType,
           amiId: instance.amiId,
           expiresAt: instance.expiresAt,
+          ...(saved.latestCheckpoint
+            ? {
+                resumedFromCheckpointDigest: saved.latestCheckpoint.manifestDigest,
+                resumedFromCheckpointSequence: saved.latestCheckpoint.sequence,
+              }
+            : {}),
         },
         saved.projectId,
       );
       return saved;
+    });
+  }
+
+  /**
+   * Central policy gate for EC2 Spot interruption recovery (#30).
+   * Records the interrupted attempt into `instanceHistory`, accumulates its cost/seconds,
+   * validates any newly promoted checkpoint (strictly scoped to `checkpoints/<jobId>/`),
+   * and either queues a replacement launch (keeping the budget reservation intact) or settles
+   * cumulative cost and fails the job when retries, remaining `maxLifetimeMs`, or remaining
+   * `maxTotalCostMicros` are exhausted.
+   */
+  async recordSpotInterruptionForRetry(
+    id: string,
+    input: {
+      instanceId: string;
+      finalState: Ec2InstanceLifecycleState;
+      endedAt: string;
+      stateReason: string | null;
+      stateReasonCode: string | null;
+      attemptSeconds: number;
+      attemptCostMicros: number;
+      promotedCheckpoint?: ComputePromotedCheckpoint | null;
+      minReplacementLifetimeMs?: number;
+      minReplacementCostMicros?: number;
+    },
+  ): Promise<{
+    job: ComputeJob;
+    shouldRelaunch: boolean;
+    remainingLifetimeMs: number;
+    remainingCostMicros: number;
+    nextAttempt: number;
+    stopReason?: string;
+  }> {
+    return this.tx(() => {
+      const job = this.load(id);
+      if (job.status !== 'running' || !job.instance) {
+        throw new DomainError(`Cannot handle Spot interruption in state ${job.status}`, 409);
+      }
+      if (job.instance.instanceId !== input.instanceId) {
+        throw new DomainError('Spot interruption instanceId does not match active instance', 409);
+      }
+      if (job.receipt) {
+        throw new DomainError('Cannot retry Spot interruption after artifact receipt was recorded', 409);
+      }
+      if (job.cost.settledMicros !== null) {
+        throw new DomainError('Cannot retry Spot interruption after job cost was settled', 409);
+      }
+      if (!Number.isSafeInteger(input.attemptCostMicros) || input.attemptCostMicros < 0 || input.attemptCostMicros > 10_000_000_000) {
+        throw new DomainError('Invalid attemptCostMicros', 400);
+      }
+      if (!Number.isSafeInteger(input.attemptSeconds) || input.attemptSeconds < 0 || input.attemptSeconds > 604_800 * 2) {
+        throw new DomainError('Invalid attemptSeconds', 400);
+      }
+      const endedAt = text(input.endedAt, 'endedAt', 64);
+      if (Number.isNaN(Date.parse(endedAt))) {
+        throw new DomainError('Invalid endedAt timestamp', 400);
+      }
+
+      const currentAttempt = job.instance.attempt ?? (job.instanceHistory?.length ?? 0) + 1;
+      let acceptedCheckpoint: ComputePromotedCheckpoint | null = null;
+      if (input.promotedCheckpoint) {
+        const cp = input.promotedCheckpoint;
+        const expectedPrefix = computeCheckpointPrefix(job.id, currentAttempt);
+        const cpPrefix = normalizeRelativePath(cp.s3Prefix, 'promotedCheckpoint.s3Prefix');
+        if (cpPrefix !== expectedPrefix) {
+          throw new DomainError(`Promoted checkpoint prefix must match ${expectedPrefix}`, 409);
+        }
+        if (cp.sourceInstanceId.toLowerCase() !== job.instance.instanceId) {
+          throw new DomainError('Promoted checkpoint sourceInstanceId does not match interrupted instance', 409);
+        }
+        const expectedDigest = computeArtifactManifestDigest(cp.files);
+        if (cp.manifestDigest.toLowerCase() !== expectedDigest) {
+          throw new DomainError('Promoted checkpoint manifestDigest mismatch', 409);
+        }
+        if (job.latestCheckpoint && cp.sequence <= job.latestCheckpoint.sequence) {
+          throw new DomainError(
+            `Promoted checkpoint sequence (${cp.sequence}) must exceed previous sequence (${job.latestCheckpoint.sequence})`,
+            409,
+          );
+        }
+        acceptedCheckpoint = {
+          attempt: currentAttempt,
+          sourceInstanceId: job.instance.instanceId,
+          sequence: cp.sequence,
+          s3Bucket: text(cp.s3Bucket, 'promotedCheckpoint.s3Bucket', 128),
+          s3Prefix: cpPrefix,
+          manifestDigest: expectedDigest,
+          files: cp.files
+            .map((f) => ({
+              path: normalizeRelativePath(f.path, 'checkpoint file path'),
+              sha256: f.sha256.toLowerCase(),
+              sizeBytes: f.sizeBytes,
+            }))
+            .sort(byPathCodeUnits),
+          ...(cp.metadata ? { metadata: { ...cp.metadata } } : {}),
+          recordedAt: text(cp.recordedAt, 'promotedCheckpoint.recordedAt', 64),
+          promotedAt: text(cp.promotedAt, 'promotedCheckpoint.promotedAt', 64),
+        };
+        job.latestCheckpoint = acceptedCheckpoint;
+        this.emit(
+          job.id,
+          'compute.checkpoint_promoted',
+          {
+            attempt: currentAttempt,
+            sourceInstanceId: job.instance.instanceId,
+            sequence: acceptedCheckpoint.sequence,
+            s3Prefix: acceptedCheckpoint.s3Prefix,
+            manifestDigest: acceptedCheckpoint.manifestDigest,
+            fileCount: acceptedCheckpoint.files.length,
+          },
+          job.projectId,
+        );
+      }
+
+      const history: ComputeInstanceAttempt[] = Array.isArray(job.instanceHistory) ? [...job.instanceHistory] : [];
+      history.push({
+        attempt: currentAttempt,
+        region: job.instance.region,
+        availabilityZone: job.instance.availabilityZone,
+        instanceId: job.instance.instanceId,
+        instanceType: job.instance.instanceType,
+        amiId: job.instance.amiId,
+        launchedAt: job.instance.launchedAt,
+        expiresAt: job.instance.expiresAt,
+        endedAt,
+        finalState: input.finalState,
+        stateReason: input.stateReason ? clip(input.stateReason, 500) : null,
+        stateReasonCode: input.stateReasonCode ? clip(input.stateReasonCode, 128) : null,
+        forcedTerminationReason: job.instance.forcedTerminationReason,
+        instanceSeconds: input.attemptSeconds,
+        costMicros: input.attemptCostMicros,
+        outcome: 'spot_interrupted',
+        checkpointDigest: acceptedCheckpoint?.manifestDigest ?? null,
+        checkpointSequence: acceptedCheckpoint?.sequence ?? null,
+      });
+      job.instanceHistory = history;
+
+      const accumulatedCost = (job.cost.priorAttemptsCostMicros ?? 0) + input.attemptCostMicros;
+      job.cost.priorAttemptsCostMicros = Math.min(accumulatedCost, job.cost.reservedMicros || accumulatedCost);
+      job.cost.priorAttemptsSeconds = (job.cost.priorAttemptsSeconds ?? 0) + input.attemptSeconds;
+
+      const budgets = computeRemainingSpotBudgets(job);
+      const minLifetimeMs = input.minReplacementLifetimeMs ?? MIN_REPLACEMENT_LIFETIME_MS;
+      const minCostMicros = input.minReplacementCostMicros ?? budgets.minReplacementCostMicros;
+      const maxRetries = job.compute.maxSpotRetries ?? 0;
+      const usedRetries = job.spotRetryCount ?? 0;
+
+      let stopReason: string | undefined;
+      if (usedRetries >= maxRetries) {
+        stopReason = `EC2 Spot instance ${job.instance.instanceId} was interrupted after exhausting maxSpotRetries (${usedRetries}/${maxRetries})`;
+      } else if (budgets.remainingLifetimeMs < minLifetimeMs) {
+        stopReason = `EC2 Spot replacement skipped after ${job.instance.instanceId} interruption: remaining maxLifetimeMs (${budgets.remainingLifetimeMs}ms) is below minimum (${minLifetimeMs}ms)`;
+      } else if (budgets.remainingCostMicros < minCostMicros) {
+        stopReason = `EC2 Spot replacement skipped after ${job.instance.instanceId} interruption: remaining budget (${budgets.remainingCostMicros} micros) is below minimum replacement cost (${minCostMicros} micros)`;
+      }
+
+      if (stopReason) {
+        job.cost.settledMicros = job.cost.priorAttemptsCostMicros;
+        job.cost.instanceSeconds = job.cost.priorAttemptsSeconds;
+        job.cost.settledAt = this.timestamp();
+        job.instance.state = input.finalState;
+        job.instance.terminatedAt = job.instance.terminatedAt ?? endedAt;
+        job.status = 'failed';
+        job.waitReason = null;
+        job.nextWakeAt = null;
+        job.failureReason = stopReason;
+        job.diagnostics.push(stopReason);
+        const saved = this.save(job);
+        this.emit(
+          saved.id,
+          'compute.spot_interrupted',
+          {
+            attempt: currentAttempt,
+            instanceId: input.instanceId,
+            relaunchQueued: false,
+            stopReason,
+            checkpointDigest: acceptedCheckpoint?.manifestDigest ?? saved.latestCheckpoint?.manifestDigest ?? null,
+            remainingLifetimeMs: budgets.remainingLifetimeMs,
+            remainingCostMicros: budgets.remainingCostMicros,
+          },
+          saved.projectId,
+        );
+        this.emit(saved.id, 'compute.failed', { reason: stopReason }, saved.projectId);
+        return {
+          job: saved,
+          shouldRelaunch: false,
+          remainingLifetimeMs: budgets.remainingLifetimeMs,
+          remainingCostMicros: budgets.remainingCostMicros,
+          nextAttempt: currentAttempt,
+          stopReason,
+        };
+      }
+
+      const nextAttempt = currentAttempt + 1;
+      job.spotRetryCount = usedRetries + 1;
+      job.status = 'queued';
+      job.waitReason = 'spot_capacity_retry';
+      job.instance = null;
+      job.nextWakeAt = null;
+      const cpNote = acceptedCheckpoint
+        ? `promoted checkpoint seq=${acceptedCheckpoint.sequence} (${acceptedCheckpoint.manifestDigest.slice(0, 12)})`
+        : job.latestCheckpoint
+          ? `reusing prior checkpoint seq=${job.latestCheckpoint.sequence} (${job.latestCheckpoint.manifestDigest.slice(0, 12)})`
+          : 'no checkpoint available (restarting from base)';
+      job.diagnostics.push(
+        `Spot interruption on attempt ${currentAttempt} (${input.instanceId}); queuing replacement attempt ${nextAttempt} (retry ${job.spotRetryCount}/${maxRetries}, ${cpNote}, remaining ${budgets.remainingLifetimeMs}ms / ${budgets.remainingCostMicros} micros)`,
+      );
+      const saved = this.save(job);
+      this.emit(
+        saved.id,
+        'compute.spot_interrupted',
+        {
+          attempt: currentAttempt,
+          instanceId: input.instanceId,
+          relaunchQueued: true,
+          nextAttempt,
+          spotRetryCount: job.spotRetryCount,
+          maxSpotRetries: maxRetries,
+          checkpointDigest: saved.latestCheckpoint?.manifestDigest ?? null,
+          checkpointSequence: saved.latestCheckpoint?.sequence ?? null,
+          remainingLifetimeMs: budgets.remainingLifetimeMs,
+          remainingCostMicros: budgets.remainingCostMicros,
+        },
+        saved.projectId,
+      );
+      return {
+        job: saved,
+        shouldRelaunch: true,
+        remainingLifetimeMs: budgets.remainingLifetimeMs,
+        remainingCostMicros: budgets.remainingCostMicros,
+        nextAttempt,
+      };
     });
   }
 
@@ -1458,8 +1863,10 @@ export class ComputeStore {
       const cleanDiagnostic = diagnostic ? clip(diagnostic, 1000) : '';
       job.diagnostics.push(cleanDiagnostic ? text(cleanDiagnostic, 'diagnostic', 1000) : cleanReason);
       if (!job.instance && job.cost.settledMicros === null) {
-        job.cost.settledMicros = 0;
-        job.cost.instanceSeconds = 0;
+        const priorCost = job.cost.priorAttemptsCostMicros ?? 0;
+        const priorSeconds = job.cost.priorAttemptsSeconds ?? 0;
+        job.cost.settledMicros = Math.min(priorCost, job.cost.reservedMicros || priorCost);
+        job.cost.instanceSeconds = priorSeconds;
         job.cost.settledAt = this.timestamp();
       }
       const saved = this.save(job);
@@ -1480,8 +1887,10 @@ export class ComputeStore {
       job.nextWakeAt = null;
       job.cancelReason = cleanReason;
       if (!job.instance && job.cost.settledMicros === null) {
-        job.cost.settledMicros = 0;
-        job.cost.instanceSeconds = 0;
+        const priorCost = job.cost.priorAttemptsCostMicros ?? 0;
+        const priorSeconds = job.cost.priorAttemptsSeconds ?? 0;
+        job.cost.settledMicros = Math.min(priorCost, job.cost.reservedMicros || priorCost);
+        job.cost.instanceSeconds = priorSeconds;
         job.cost.settledAt = this.timestamp();
       }
       const saved = this.save(job);

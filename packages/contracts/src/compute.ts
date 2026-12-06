@@ -71,6 +71,11 @@ export interface ComputeSpec {
   userDataScript?: string;
   /** Root volume size in GiB. Omitted: the AMI's own size. */
   rootVolumeGb?: number;
+  /**
+   * Maximum automatic replacement launches after EC2 Spot interruption (0..10, default 0).
+   * Cumulative `maxLifetimeMs` and `maxTotalCostMicros` ceilings apply across all attempts.
+   */
+  maxSpotRetries?: number;
   s3ArtifactPrefix: string;
   /** Pinned inputs readable by BOTH the training instance and the independent verifier (under inputs/). */
   inputs?: ComputeInputSpec;
@@ -142,6 +147,59 @@ export interface ComputeArtifactReceipt {
   recordedAt: string;
 }
 
+/**
+ * Completed checkpoint manifest written by a training script under `${HIVEMIND_CHECKPOINT_UPLOAD_PREFIX}/checkpoint-receipt.json`
+ * (and promoted by the Control Plane to `checkpoints/<jobId>/attempt-<n>/checkpoint-receipt.json`).
+ */
+export interface ComputeCheckpointReceipt {
+  version: 1;
+  jobId: string;
+  /** 1-based attempt number that produced this checkpoint. Bound by the Control Plane on promotion. */
+  attempt?: number;
+  /** EC2 instance ID that produced this checkpoint. Bound by the Control Plane on promotion. */
+  instanceId?: string;
+  /** Monotonically increasing checkpoint sequence number (e.g., epoch or step index, >= 1). */
+  sequence: number;
+  s3Bucket: string;
+  s3Prefix: string;
+  manifestDigest: string;
+  files: ComputeArtifactFile[];
+  /** Optional lightweight progress metadata (epoch, step, loss, etc.). */
+  metadata?: Record<string, number | string | boolean>;
+  recordedAt: string;
+}
+
+/** Control-Plane-verified checkpoint promoted to `checkpoints/<jobId>/attempt-<n>` (no presigned URLs persisted). */
+export interface ComputePromotedCheckpoint {
+  attempt: number;
+  sourceInstanceId: string;
+  sequence: number;
+  s3Bucket: string;
+  s3Prefix: string;
+  manifestDigest: string;
+  files: ComputeArtifactFile[];
+  metadata?: Record<string, number | string | boolean>;
+  recordedAt: string;
+  promotedAt: string;
+}
+
+/** Ephemeral resume manifest written to S3 for a replacement instance (contains short-lived presigned GET URLs). */
+export interface ComputeCheckpointResumeDelivery {
+  version: 1;
+  jobId: string;
+  attempt: number;
+  sourceInstanceId: string;
+  sequence: number;
+  s3Bucket: string;
+  s3Prefix: string;
+  manifestDigest: string;
+  files: Array<ComputeArtifactFile & { downloadUrl?: string }>;
+  metadata?: Record<string, number | string | boolean>;
+  recordedAt: string;
+  promotedAt: string;
+  expiresAt?: string;
+}
+
 export interface ComputeReleasePolicy {
   mode: 'hf_release' | 's3_artifact_only';
   hfRepository?: string;
@@ -200,6 +258,10 @@ export interface ComputeCostRecord {
   hourlyRateUsd: number;
   instanceSeconds: number | null;
   settledAt: string | null;
+  /** Cumulative estimated cost (micros) from prior interrupted attempts before final settlement. */
+  priorAttemptsCostMicros?: number;
+  /** Cumulative billed seconds from prior interrupted attempts before final settlement. */
+  priorAttemptsSeconds?: number;
 }
 
 export type Ec2InstanceLifecycleState =
@@ -212,6 +274,8 @@ export type Ec2InstanceLifecycleState =
   | 'unknown';
 
 export interface ComputeInstanceState {
+  /** 1-based attempt number for this job (defaults to 1 for legacy records). */
+  attempt?: number;
   region: string;
   availabilityZone: string | null;
   instanceId: string;
@@ -222,6 +286,34 @@ export interface ComputeInstanceState {
   state: Ec2InstanceLifecycleState;
   terminatedAt: string | null;
   forcedTerminationReason: string | null;
+}
+
+export type ComputeInstanceAttemptOutcome =
+  | 'completed'
+  | 'spot_interrupted'
+  | 'ttl_expired'
+  | 'cancelled'
+  | 'failed';
+
+export interface ComputeInstanceAttempt {
+  attempt: number;
+  region: string;
+  availabilityZone: string | null;
+  instanceId: string;
+  instanceType: string;
+  amiId: string;
+  launchedAt: string;
+  expiresAt: string;
+  endedAt: string;
+  finalState: Ec2InstanceLifecycleState;
+  stateReason: string | null;
+  stateReasonCode: string | null;
+  forcedTerminationReason: string | null;
+  instanceSeconds: number;
+  costMicros: number;
+  outcome: ComputeInstanceAttemptOutcome;
+  checkpointDigest: string | null;
+  checkpointSequence: number | null;
 }
 
 export interface ComputeJob {
@@ -240,6 +332,12 @@ export interface ComputeJob {
   releasePolicy: ComputeReleasePolicy;
   cost: ComputeCostRecord;
   instance: ComputeInstanceState | null;
+  /** Number of Spot replacement retries consumed so far (0 on initial launch). */
+  spotRetryCount?: number;
+  /** Latest Control-Plane-verified promoted checkpoint for this job (isolated per job). */
+  latestCheckpoint?: ComputePromotedCheckpoint | null;
+  /** Chronological history of prior EC2 instance attempts for this job. */
+  instanceHistory?: ComputeInstanceAttempt[];
   nextWakeAt: string | null;
   receipt: ComputeArtifactReceipt | null;
   releaseAttestation: ComputeReleaseAttestation | null;

@@ -152,6 +152,7 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
           instanceProfileArn: z.string().min(20).max(256).optional(),
           userDataScript: z.string().max(16_384).optional(),
           rootVolumeGb: z.number().int().min(8).max(2000).optional(),
+          maxSpotRetries: z.number().int().min(0).max(10).optional(),
           s3ArtifactPrefix: z.string().min(1).max(512),
           inputs: z
             .strictObject({

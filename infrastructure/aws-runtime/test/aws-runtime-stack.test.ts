@@ -395,8 +395,24 @@ test('training instances write only their own staging folder and the Control Pla
   const env = JSON.stringify(template.findResources('AWS::ECS::TaskDefinition'));
   assert.match(env, /HIVEMIND_MF_TRAINING_ROLE_ID/);
   template.hasResourceProperties('AWS::S3::Bucket', {
-    LifecycleConfiguration: { Rules: Match.arrayWith([Match.objectLike({ Id: 'expire-training-staging', Prefix: 'staging/' })]) },
+    LifecycleConfiguration: {
+      Rules: Match.arrayWith([
+        Match.objectLike({ Id: 'expire-training-staging', Prefix: 'staging/' }),
+        Match.objectLike({ Id: 'expire-compute-checkpoints', Prefix: 'checkpoints/' }),
+      ]),
+    },
   });
+  // Issue #30: Control Plane owns checkpoints/* (promotion + presigning), while training instances
+  // have an explicit Deny on checkpoints/* and no Allow to read staging/* or checkpoints/*.
+  assert.match(cp, /\/checkpoints\/\*/);
+  const denyCp = train.find((st) => st.Sid === 'DenyDirectCheckpointAccess');
+  assert.equal(denyCp?.Effect, 'Deny');
+  assert.match(JSON.stringify(denyCp?.Resource), /\/checkpoints\/\*"/);
+  for (const st of train.filter((st) => st.Effect === 'Allow')) {
+    if (JSON.stringify(st.Action).includes('s3:GetObject')) {
+      assert.doesNotMatch(JSON.stringify(st.Resource), /\/checkpoints\/|\/staging\//);
+    }
+  }
 });
 
 test('agent credentials parent role is separate, assumable only by the Control Plane and capped at 900 seconds', () => {

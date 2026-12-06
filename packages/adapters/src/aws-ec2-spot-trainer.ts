@@ -43,9 +43,36 @@ export interface DescribedSpotInstance {
   availabilityZone: string | null;
   launchTime: string | null;
   stateReason: string | null;
+  /** EC2 stateReason.code (e.g., `Server.SpotInstanceTermination`, `Client.InstanceInitiatedShutdown`). */
+  stateReasonCode?: string | null;
   /** When the instance left the running state, from EC2's state transition reason. Null when EC2 gives no time. */
   stateTransitionTime?: string | null;
   tags: Record<string, string>;
+}
+
+const SPOT_INTERRUPTION_CODES = new Set([
+  'Server.SpotInstanceTermination',
+  'Server.SpotInstanceShutdown',
+]);
+
+/**
+ * Distinguishes EC2 Spot capacity/price interruption from normal script shutdown (`Client.InstanceInitiatedShutdown`)
+ * or operator/TTL-guard termination (`Client.UserInitiatedShutdown`). Fail-closed on absent or unknown reasons.
+ */
+export function isSpotInterruptionTermination(
+  described: Pick<DescribedSpotInstance, 'stateReason' | 'stateReasonCode'>,
+): boolean {
+  const code = described.stateReasonCode?.trim() ?? '';
+  if (code) {
+    if (SPOT_INTERRUPTION_CODES.has(code)) return true;
+    if (code.startsWith('Client.')) return false;
+  }
+  const reason = described.stateReason?.trim() ?? '';
+  if (!reason) return false;
+  if (/^Client\./i.test(reason)) return false;
+  return /\b(?:Server\.SpotInstanceTermination|Server\.SpotInstanceShutdown|SpotInstanceTermination|Spot instance termination|spot interruption)\b/i.test(
+    reason,
+  );
 }
 
 export interface ExpiredSpotSweepResult {
@@ -239,6 +266,7 @@ function parseInstanceBlock(region: string, block: string): DescribedSpotInstanc
   const launchTime = firstTagValue(block, 'launchTime');
   const stateReasonBlock = firstTagValue(block, 'stateReason') ?? '';
   const stateReason = firstTagValue(stateReasonBlock, 'message');
+  const stateReasonCode = firstTagValue(stateReasonBlock, 'code');
   const tagSetBlock = firstTagValue(block, 'tagSet') ?? '';
   const tags: Record<string, string> = {};
   for (const tagItem of extractTagBlocks(tagSetBlock, 'item')) {
@@ -255,6 +283,7 @@ function parseInstanceBlock(region: string, block: string): DescribedSpotInstanc
     availabilityZone,
     launchTime,
     stateReason,
+    stateReasonCode,
     stateTransitionTime: parseStateTransitionTime(firstTagValue(block, 'reason')),
     tags,
   };

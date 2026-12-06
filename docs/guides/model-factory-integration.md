@@ -318,6 +318,15 @@ Control Plane은 부트스트랩에서 IMDSv2로 인스턴스 ID를 읽어 `HIVE
 
 이 방식은 학습 코드와 부트스트랩을 모두 막는다. 이슈 #19에서 제안한 학습 프로세스용 `GetScopedCredentials`는 쓰지 않았다. 학습 프로세스를 root가 아닌 사용자로 바꾸고 자격 증명 갱신 장치를 두어야 해서 SMF 스크립트를 바꿔야 하기 때문이다. 스테이징 도입 전에 기동한 작업은 작업 접두사에 직접 올린 영수증도 그대로 인정한다.
 
+### 스팟 교체 인스턴스 간 작업별 S3 체크포인트 복구 (이슈 #30)
+
+장시간 EC2 Spot 학습에서 스팟 중단(`Server.SpotInstanceTermination` / `Server.SpotInstanceShutdown`)이 일어났을 때, 작업 사양에 `compute.maxSpotRetries`(1..10, 기본 0)를 지정하면 Control Plane이 같은 작업의 마지막 완료 체크포인트만 검증·승격해 교체 인스턴스에 전달한다.
+
+- **체크포인트 저장 규약**: Control Plane은 부트스트랩에 `HIVEMIND_SPOT_ATTEMPT`와 `HIVEMIND_CHECKPOINT_UPLOAD_PREFIX="${HIVEMIND_ARTIFACT_PREFIX}/checkpoints"`를 주입한다. 학습 스크립트는 에폭 완료 시 또는 IMDSv2 스팟 중단 2분 알림(`http://169.254.169.254/latest/meta-data/spot/instance-action`) 수신 시 체크포인트 파일들을 `${HIVEMIND_CHECKPOINT_UPLOAD_PREFIX}/<path>`에 먼저 올리고, 마지막에 SHA-256 매니페스트(`version: 1`, `jobId`, `sequence`, `s3Bucket`, `s3Prefix`, `manifestDigest`, `files`, `recordedAt`)를 담은 `${HIVEMIND_CHECKPOINT_UPLOAD_PREFIX}/checkpoint-receipt.json`을 원자적 완료 표식으로 기록한다.
+- **타 작업 격리 (IAM 최소화 + 단기 서명 URL)**: 학습 인스턴스 역할은 `checkpoints/*`에 대해 읽기·쓰기·삭제를 명시적으로 거부(`DenyDirectCheckpointAccess`)하며 다른 인스턴스의 `staging/*`도 읽지 못한다. Control Plane만 `checkpoints/*` 읽기·쓰기 권한(14일 수명 주기 만료)을 가진다. 스팟 중단이 감지되면 Control Plane이 `jobId`, `s3Prefix`, `manifestDigest`, `sequence` 증가 및 파일 크기를 검증한 뒤 `checkpoints/<jobId>/attempt-<n>/`로 서버 측 복사하고, 해당 작업의 파일들만 가리키는 단기 SigV4 사전 서명 GET URL(기본 15분)을 담은 `checkpoints/<jobId>/resume-attempt-<next>.json`을 생성해 교체 인스턴스 User-Data로 전달한다. 사전 서명 URL은 DB·이벤트·진단 로그에 저장하지 않는다.
+- **User-Data 16,384바이트 한도 보장**: 교체 인스턴스에는 `HIVEMIND_CHECKPOINT_RESUME='1'`, `HIVEMIND_CHECKPOINT_ATTEMPT`, `HIVEMIND_CHECKPOINT_SEQUENCE`, `HIVEMIND_CHECKPOINT_PREFIX`, `HIVEMIND_CHECKPOINT_DIGEST`, `HIVEMIND_CHECKPOINT_MANIFEST_S3_KEY`, `HIVEMIND_CHECKPOINT_MANIFEST_SHA256`, `HIVEMIND_CHECKPOINT_MANIFEST_URL`을 고정 크기로 주입한다. `HIVEMIND_CHECKPOINT_MANIFEST_B64`는 4,096자 이하이고 전체 User-Data가 16,384바이트 이하일 때만 포함하며, 초과 시 생략하고 S3 매니페스트 URL 포인터만 전달한다.
+- **재시도·수명·예산 상한**: 일반 스크립트 종료(`Client.InstanceInitiatedShutdown`), 원인 미상 종료, TTL 만료, 취소는 재시도하지 않는다. 교체 기동 중에도 기존 예산 예약은 유지되며 이전 시도의 소요 시간·비용은 `instanceHistory`와 `cost.priorAttemptsCostMicros`/`priorAttemptsSeconds`에 누적된다. 잔여 `maxLifetimeMs`가 60초 미만이거나 잔여 `maxTotalCostMicros`가 최소 60초 과금 미만이면 재기동을 중단하고 누적 비용을 정산한 뒤 실패 처리한다.
+
 ### 자율 반복을 위한 플랫폼 기능 (이슈 #20)
 
 Silicon Model Factory(SMF)는 과제 조사부터 Hugging Face 공개까지를 사람 개입 없이 반복한다(2026-11-28 사람의 결정, SMF `plans/autonomy-loop.md`). 반복의 정책은 SMF가 정하고, HIVEMIND는 아래 다섯 기능으로 실행·권한·감사를 맡는다. 각 기능은 운영자 설정으로 허용한 저장소에만 동작한다.

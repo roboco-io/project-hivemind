@@ -177,6 +177,8 @@ export class AwsRuntimeStack extends Stack {
         { id: 'expire-sessions', prefix: 'sessions/', expiration: Duration.days(30) },
         // Training instances write here; the Control Plane copies checked artifacts to models/ on receipt.
         { id: 'expire-training-staging', prefix: 'staging/', expiration: Duration.days(14) },
+        // Control Plane promotes verified per-job Spot checkpoints here for replacement instances (issue #30).
+        { id: 'expire-compute-checkpoints', prefix: 'checkpoints/', expiration: Duration.days(14) },
       ],
     });
 
@@ -385,6 +387,7 @@ export class AwsRuntimeStack extends Stack {
     this.artifactsBucket.grantReadWrite(this.controlPlaneRole, 'models/*');
     this.artifactsBucket.grantReadWrite(this.controlPlaneRole, 'projects/*');
     this.artifactsBucket.grantRead(this.controlPlaneRole, 'staging/*');
+    this.artifactsBucket.grantReadWrite(this.controlPlaneRole, 'checkpoints/*');
     this.githubDraftPrSecret.grantRead(this.controlPlaneRole);
     this.hfReleaseTokenSecret.grantRead(this.controlPlaneRole);
     // Aurora DSQL IAM authentication for Control Plane ONLY (workers communicate strictly through Control Plane HTTP API).
@@ -574,6 +577,16 @@ export class AwsRuntimeStack extends Stack {
           this.artifactsBucket.arnForObjects('models/*/verifier-inputs/*'),
           this.artifactsBucket.arnForObjects('projects/*/*/verifier-inputs/*'),
         ],
+      }),
+    );
+    // Cross-job checkpoint isolation (#30): training instances never read/write/delete checkpoints/* directly;
+    // replacement instances receive only short-lived presigned GET URLs signed by ControlPlaneTaskRole for their own job.
+    this.trainingInstanceRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyDirectCheckpointAccess',
+        effect: iam.Effect.DENY,
+        actions: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
+        resources: [this.artifactsBucket.arnForObjects('checkpoints/*')],
       }),
     );
     this.trainingInstanceRole.addToPolicy(

@@ -22,6 +22,8 @@ export interface S3ObjectPort {
   openObjectStream?(key: string, expectedSha256: string, expectedSize: number, signal?: AbortSignal): Promise<AsyncIterable<Uint8Array>>;
   /** Server-side copy inside the bucket (single request, objects up to 5 GiB). */
   copyObject?(sourceKey: string, destinationKey: string, signal?: AbortSignal): Promise<void>;
+  /** Generates a short-lived SigV4 presigned GET URL for a single object (60..3600 seconds, default 900). */
+  presignGetObject?(key: string, expiresInSeconds?: number): Promise<{ url: string; expiresAt: string }>;
 }
 
 const BUCKET_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
@@ -39,11 +41,63 @@ function hmac(key: Buffer | string, value: string): Buffer {
   return createHmac('sha256', key).update(value, 'utf8').digest();
 }
 
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 function encodeS3Path(key: string): string {
   if (!key || key.startsWith('/') || key.includes('..') || key.includes('\\') || key.includes('\0')) {
     throw new Error(`Unsafe S3 object key: ${key}`);
   }
-  return '/' + key.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+  return '/' + key.split('/').map((segment) => encodeRfc3986(segment)).join('/');
+}
+
+const DEFAULT_PRESIGN_EXPIRES_SECONDS = 900;
+const MIN_PRESIGN_EXPIRES_SECONDS = 60;
+const MAX_PRESIGN_EXPIRES_SECONDS = 3600;
+
+export function createPresignedS3GetUrl(options: {
+  region: string;
+  bucket: string;
+  key: string;
+  credentials: AwsEcsCredentials;
+  nowMs: number;
+  expiresInSeconds?: number;
+}): { url: string; expiresAt: string } {
+  const ttl = options.expiresInSeconds ?? DEFAULT_PRESIGN_EXPIRES_SECONDS;
+  if (!Number.isSafeInteger(ttl) || ttl < MIN_PRESIGN_EXPIRES_SECONDS || ttl > MAX_PRESIGN_EXPIRES_SECONDS) {
+    throw new Error(`Presigned URL expiresInSeconds must be an integer between ${MIN_PRESIGN_EXPIRES_SECONDS} and ${MAX_PRESIGN_EXPIRES_SECONDS}`);
+  }
+  const host = `${options.bucket}.s3.${options.region}.amazonaws.com`;
+  const canonicalUri = encodeS3Path(options.key);
+  const iso = new Date(options.nowMs).toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const amzDate = iso.slice(0, 15) + 'Z';
+  const dateStamp = iso.slice(0, 8);
+  const scope = `${dateStamp}/${options.region}/s3/aws4_request`;
+  const queryEntries: [string, string][] = [
+    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+    ['X-Amz-Credential', `${options.credentials.accessKeyId}/${scope}`],
+    ['X-Amz-Date', amzDate],
+    ['X-Amz-Expires', String(ttl)],
+    ['X-Amz-SignedHeaders', 'host'],
+  ];
+  if (options.credentials.sessionToken) {
+    queryEntries.push(['X-Amz-Security-Token', options.credentials.sessionToken]);
+  }
+  queryEntries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonicalQueryString = queryEntries.map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`).join('&');
+  const canonicalHeaders = `host:${host}\n`;
+  const canonicalRequest = ['GET', canonicalUri, canonicalQueryString, canonicalHeaders, 'host', 'UNSIGNED-PAYLOAD'].join('\n');
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256HexBytes(Buffer.from(canonicalRequest, 'utf8'))].join('\n');
+  const kDate = hmac(`AWS4${options.credentials.secretAccessKey}`, dateStamp);
+  const kRegion = hmac(kDate, options.region);
+  const kService = hmac(kRegion, 's3');
+  const kSigning = hmac(kService, 'aws4_request');
+  const signature = createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+  return {
+    url: `https://${host}${canonicalUri}?${canonicalQueryString}&X-Amz-Signature=${signature}`,
+    expiresAt: new Date(options.nowMs + ttl * 1000).toISOString(),
+  };
 }
 
 function signS3Request(options: {
@@ -243,6 +297,18 @@ export function createAwsS3ArtifactsPort(config: AwsS3ArtifactsConfig): S3Object
         contentLength,
         etag: response.headers.get('etag') ?? undefined,
       };
+    },
+
+    async presignGetObject(key, expiresInSeconds) {
+      const credentials = await config.credentials();
+      return createPresignedS3GetUrl({
+        region: config.region,
+        bucket: config.bucket,
+        key,
+        credentials,
+        nowMs: now(),
+        expiresInSeconds,
+      });
     },
   };
 }

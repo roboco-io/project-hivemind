@@ -2,12 +2,18 @@ import type { ComputeJob } from '../../contracts/src/compute.js';
 import type { ComputeStore } from './compute.js';
 import { DomainError } from './store.js';
 
+export const MIN_REPLACEMENT_LIFETIME_MS = 60_000;
+
+/** Minimum estimated cost (micros) for a 60-second EC2 Linux billing unit at `maxHourlyPriceUsd`. */
+export function minimumReplacementCostMicros(maxHourlyPriceUsd: number): number {
+  return Math.ceil(Number(((60 * maxHourlyPriceUsd * 1_000_000) / 3600).toFixed(6)));
+}
+
 /**
- * Estimated instance cost from launch to `endedMs`, at the job's maximum hourly price.
- * EC2 Linux bills per second with a 60-second minimum. The result never exceeds the reserved amount.
- * This is an upper-bound estimate from the price cap, not the billed Spot price.
+ * Estimated cost for the job's currently active EC2 instance from its launch to `endedMs`,
+ * at the job's maximum hourly price (EC2 Linux 60-second minimum).
  */
-export function calculateActualCostMicros(
+export function calculateSingleInstanceCostMicros(
   job: ComputeJob,
   endedMs: number,
 ): { actualCostMicros: number; instanceSeconds: number } {
@@ -18,6 +24,26 @@ export function calculateActualCostMicros(
   return {
     actualCostMicros: Math.min(rawMicros, job.cost.reservedMicros || rawMicros),
     instanceSeconds: billedSeconds,
+  };
+}
+
+/**
+ * Cumulative estimated instance cost across all attempts (prior interrupted attempts plus the
+ * currently active instance from launch to `endedMs`), at the job's maximum hourly price.
+ * EC2 Linux bills per second with a 60-second minimum per instance. The result never exceeds the reserved amount.
+ * This is an upper-bound estimate from the price cap, not the billed Spot price.
+ */
+export function calculateActualCostMicros(
+  job: ComputeJob,
+  endedMs: number,
+): { actualCostMicros: number; instanceSeconds: number } {
+  const single = calculateSingleInstanceCostMicros(job, endedMs);
+  const priorCostMicros = job.cost.priorAttemptsCostMicros ?? 0;
+  const priorSeconds = job.cost.priorAttemptsSeconds ?? 0;
+  const totalRawMicros = priorCostMicros + single.actualCostMicros;
+  return {
+    actualCostMicros: Math.min(totalRawMicros, job.cost.reservedMicros || totalRawMicros),
+    instanceSeconds: priorSeconds + single.instanceSeconds,
   };
 }
 

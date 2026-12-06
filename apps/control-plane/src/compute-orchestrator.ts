@@ -1,17 +1,20 @@
 import { createHash } from 'node:crypto';
 import type {
   ComputeArtifactReceipt,
+  ComputeCheckpointResumeDelivery,
   ComputeInputSpec,
   ComputeJob,
   ComputeJobDiagnostics,
   ComputePlacementPlan,
+  ComputePromotedCheckpoint,
   ComputeReleaseAttestation,
   ComputeReleaseDecision,
   ComputeReleasePublication,
 } from '../../../packages/contracts/src/compute.js';
-import type {
-  Ec2SpotTrainerPort,
-  ExpiredSpotSweepResult,
+import {
+  isSpotInterruptionTermination,
+  type Ec2SpotTrainerPort,
+  type ExpiredSpotSweepResult,
 } from '../../../packages/adapters/src/aws-ec2-spot-trainer.js';
 import type { S3ObjectPort } from '../../../packages/adapters/src/aws-s3-artifacts.js';
 import {
@@ -19,8 +22,18 @@ import {
   type PublicAmiResolverPort,
 } from '../../../packages/adapters/src/aws-ssm-public-ami.js';
 import type { SpotPlacementFeedPort } from '../../../packages/adapters/src/spot-placement-feed.js';
-import type { ComputeApprovalBudgetContext, ComputeStore } from '../../../packages/core/src/compute.js';
-import { calculateActualCostMicros } from '../../../packages/core/src/compute-guard-settlement.js';
+import {
+  computeCheckpointPrefix,
+  computeRemainingSpotBudgets,
+  validateComputeCheckpointReceipt,
+  type ComputeApprovalBudgetContext,
+  type ComputeStore,
+} from '../../../packages/core/src/compute.js';
+import {
+  calculateActualCostMicros,
+  calculateSingleInstanceCostMicros,
+  MIN_REPLACEMENT_LIFETIME_MS,
+} from '../../../packages/core/src/compute-guard-settlement.js';
 import {
   computeCandidateRegions,
   type LivePlacementScores,
@@ -149,6 +162,8 @@ export interface ComputeOrchestratorOptions {
   stagingPromotionTimeoutMs?: number;
   /** Bounded parallel S3 CopyObject concurrency during staging promotion (default: 4, range 1..8). */
   stagingCopyConcurrency?: number;
+  /** Short-lived TTL in seconds for presigned S3 GET URLs delivered to Spot replacement instances (default: 900, range 60..3600). */
+  checkpointUrlTtlSeconds?: number;
   now?: () => number;
   trainingRoleId?: string;
   notify?: (kind: 'release_published' | 'release_failed' | 'budget_exhausted', subject: string, message: string) => Promise<void>;
@@ -157,6 +172,9 @@ export interface ComputeOrchestratorOptions {
 const MAX_INLINE_INPUT_VERIFY_BYTES = 5 * 1024 * 1024;
 const DEFAULT_STAGING_PROMOTION_TIMEOUT_MS = 300_000;
 const DEFAULT_STAGING_COPY_CONCURRENCY = 4;
+const DEFAULT_CHECKPOINT_URL_TTL_SECONDS = 900;
+const MAX_INLINE_CHECKPOINT_MANIFEST_B64_CHARS = 4_096;
+const EC2_USER_DATA_MAX_BYTES = 16_384;
 const MAX_STAGING_PROMOTION_DEFERS = 5;
 const STAGING_DEFER_RETRY_MS = 15_000;
 const STAGING_ROLE_ID = /^AROA[A-Z0-9]{12,124}$/;
@@ -165,6 +183,18 @@ type S3ReceiptLoadResult =
   | { status: 'loaded'; receipt: ComputeArtifactReceipt }
   | { status: 'absent' }
   | { status: 'deferred'; reason: string };
+
+type S3CheckpointPromoteResult =
+  | { status: 'promoted'; checkpoint: ComputePromotedCheckpoint }
+  | { status: 'absent' }
+  | { status: 'deferred'; reason: string };
+
+export interface ComposeCheckpointUserDataInput {
+  promoted: ComputePromotedCheckpoint;
+  manifestS3Key?: string;
+  manifestSha256?: string;
+  manifestUrl?: string;
+}
 
 function isAbortOrTransientS3Error(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
@@ -210,7 +240,8 @@ export function sanitizeDiagnosticsLog(raw: string): string {
     .replace(/\b(hmproj|hf|ghp|ghs|gho|ghu|ghr|github_pat|xox[baprs])_[A-Za-z0-9_-]{8,}\b/g, '$1_[REDACTED]')
     .replace(/\b(sk-[A-Za-z0-9_-]{12,})\b/g, '[REDACTED]')
     .replace(/\b(A(?:KIA|SIA)[0-9A-Z]{16})\b/g, '[REDACTED]')
-    .replace(/(AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|HIVEMIND_(?:OPERATOR|AGENT|WORKER)_TOKEN)\s*[:=]\s*[^\s'"\r\n]+/gi, '$1=[REDACTED]');
+    .replace(/(AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|HIVEMIND_(?:OPERATOR|AGENT|WORKER)_TOKEN)\s*[:=]\s*[^\s'"\r\n]+/gi, '$1=[REDACTED]')
+    .replace(/([?&](?:X-Amz-Security-Token|X-Amz-Signature|X-Amz-Credential)=)[^&\s'"\r\n]+/gi, '$1[REDACTED]');
 }
 
 function extractFirstErrorLine(text: string): string | null {
@@ -224,11 +255,27 @@ function extractFirstErrorLine(text: string): string | null {
   return null;
 }
 
+function renderUserDataWithHeader(script: string, lines: readonly string[]): string {
+  const header = ['# --- HIVEMIND pinned job metadata (injected by Control Plane) ---', ...lines, '# --- end HIVEMIND metadata ---'].join('\n');
+  if (script.startsWith('#!')) {
+    const nl = script.indexOf('\n');
+    return nl === -1 ? `${script}\n${header}\n` : `${script.slice(0, nl + 1)}${header}\n${script.slice(nl + 1)}`;
+  }
+  return `#!/bin/bash\n${header}\n${script}`;
+}
+
 export function composeComputeUserData(
   job: ComputeJob,
-  envMeta: { artifactsBucket?: string; artifactsRegion?: string; stagingRoleId?: string },
+  envMeta: {
+    artifactsBucket?: string;
+    artifactsRegion?: string;
+    stagingRoleId?: string;
+    attempt?: number;
+    checkpoint?: ComposeCheckpointUserDataInput;
+  },
 ): string | undefined {
   if (job.compute.userDataScript === undefined) return undefined;
+  const attempt = envMeta.attempt ?? job.instance?.attempt ?? (job.instanceHistory?.length ?? 0) + 1;
   const lines = [
     `export HIVEMIND_JOB_ID=${shellSingleQuote(job.id)}`,
     `export HIVEMIND_PROJECT_ID=${shellSingleQuote(job.projectId)}`,
@@ -236,6 +283,7 @@ export function composeComputeUserData(
     `export HIVEMIND_WORKLOAD_KIND=${shellSingleQuote(job.workloadKind)}`,
     // Kept for training scripts migrated from Model Factory
     `export HIVEMIND_MODEL_ID=${shellSingleQuote(job.workloadId)}`,
+    `export HIVEMIND_SPOT_ATTEMPT=${shellSingleQuote(String(attempt))}`,
   ];
   if (envMeta.stagingRoleId) {
     if (!STAGING_ROLE_ID.test(envMeta.stagingRoleId)) throw new Error('Invalid compute instance role ID');
@@ -250,6 +298,7 @@ export function composeComputeUserData(
   } else {
     lines.push(`export HIVEMIND_ARTIFACT_PREFIX=${shellSingleQuote(job.compute.s3ArtifactPrefix)}`);
   }
+  lines.push('export HIVEMIND_CHECKPOINT_UPLOAD_PREFIX="${HIVEMIND_ARTIFACT_PREFIX}/checkpoints"');
   if (envMeta.artifactsBucket) {
     lines.push(`export HIVEMIND_ARTIFACTS_BUCKET=${shellSingleQuote(envMeta.artifactsBucket)}`);
   }
@@ -262,16 +311,58 @@ export function composeComputeUserData(
     lines.push(`export HIVEMIND_INPUTS_DIGEST=${shellSingleQuote(job.compute.inputs.digest)}`);
     lines.push(`export HIVEMIND_INPUTS_MANIFEST_B64=${shellSingleQuote(manifestB64)}`);
   }
-  const header = ['# --- HIVEMIND pinned job metadata (injected by Control Plane) ---', ...lines, '# --- end HIVEMIND metadata ---'].join('\n');
   const script = job.compute.userDataScript;
-  let combined: string;
-  if (script.startsWith('#!')) {
-    const nl = script.indexOf('\n');
-    combined = nl === -1 ? `${script}\n${header}\n` : `${script.slice(0, nl + 1)}${header}\n${script.slice(nl + 1)}`;
-  } else {
-    combined = `#!/bin/bash\n${header}\n${script}`;
+  if (envMeta.checkpoint) {
+    const cp = envMeta.checkpoint;
+    const expectedJobPrefix = `checkpoints/${job.id}/`;
+    if (!cp.promoted.s3Prefix.startsWith(expectedJobPrefix)) {
+      throw new Error(`Checkpoint prefix does not belong to job ${job.id}`);
+    }
+    lines.push(
+      `export HIVEMIND_CHECKPOINT_RESUME='1'`,
+      `export HIVEMIND_CHECKPOINT_ATTEMPT=${shellSingleQuote(String(cp.promoted.attempt))}`,
+      `export HIVEMIND_CHECKPOINT_SEQUENCE=${shellSingleQuote(String(cp.promoted.sequence))}`,
+      `export HIVEMIND_CHECKPOINT_PREFIX=${shellSingleQuote(cp.promoted.s3Prefix)}`,
+      `export HIVEMIND_CHECKPOINT_DIGEST=${shellSingleQuote(cp.promoted.manifestDigest)}`,
+    );
+    if (cp.manifestS3Key) {
+      lines.push(`export HIVEMIND_CHECKPOINT_MANIFEST_S3_KEY=${shellSingleQuote(cp.manifestS3Key)}`);
+    }
+    if (cp.manifestSha256) {
+      lines.push(`export HIVEMIND_CHECKPOINT_MANIFEST_SHA256=${shellSingleQuote(cp.manifestSha256)}`);
+    }
+    if (cp.manifestUrl) {
+      lines.push(`export HIVEMIND_CHECKPOINT_MANIFEST_URL=${shellSingleQuote(cp.manifestUrl)}`);
+    }
+    const inlineManifest = {
+      version: 1 as const,
+      jobId: job.id,
+      attempt: cp.promoted.attempt,
+      sourceInstanceId: cp.promoted.sourceInstanceId,
+      sequence: cp.promoted.sequence,
+      s3Bucket: cp.promoted.s3Bucket,
+      s3Prefix: cp.promoted.s3Prefix,
+      manifestDigest: cp.promoted.manifestDigest,
+      files: cp.promoted.files,
+      ...(cp.promoted.metadata ? { metadata: cp.promoted.metadata } : {}),
+      recordedAt: cp.promoted.recordedAt,
+      promotedAt: cp.promoted.promotedAt,
+    };
+    const inlineB64 = Buffer.from(JSON.stringify(inlineManifest), 'utf8').toString('base64');
+    const inlineLine = `export HIVEMIND_CHECKPOINT_MANIFEST_B64=${shellSingleQuote(inlineB64)}`;
+    const hasOffloadPointer = Boolean(cp.manifestUrl || cp.manifestS3Key);
+    const candidateWithInline = renderUserDataWithHeader(script, [...lines, inlineLine]);
+    if (
+      inlineB64.length <= MAX_INLINE_CHECKPOINT_MANIFEST_B64_CHARS &&
+      Buffer.byteLength(candidateWithInline, 'utf8') <= EC2_USER_DATA_MAX_BYTES
+    ) {
+      lines.push(inlineLine);
+    } else if (!hasOffloadPointer) {
+      throw new Error('Composed userDataScript with HIVEMIND metadata exceeds EC2 16384-byte limit');
+    }
   }
-  if (Buffer.byteLength(combined, 'utf8') > 16_384) {
+  const combined = renderUserDataWithHeader(script, lines);
+  if (Buffer.byteLength(combined, 'utf8') > EC2_USER_DATA_MAX_BYTES) {
     throw new Error('Composed userDataScript with HIVEMIND metadata exceeds EC2 16384-byte limit');
   }
   return combined;
@@ -281,15 +372,21 @@ const PUBLISH_TIMEOUT_MS = 30 * 60_000;
 
 export class ComputeOrchestrator {
   private readonly publishing = new Set<string>();
+  private readonly inFlightLaunches = new Set<string>();
   private readonly wakeIntervalMs: number;
   private readonly stagingPromotionTimeoutMs: number;
   private readonly stagingCopyConcurrency: number;
+  private readonly checkpointUrlTtlSeconds: number;
   private readonly now: () => number;
 
   constructor(private readonly options: ComputeOrchestratorOptions) {
     this.wakeIntervalMs = options.wakeIntervalMs ?? 300_000;
     this.stagingPromotionTimeoutMs = Math.max(1_000, options.stagingPromotionTimeoutMs ?? DEFAULT_STAGING_PROMOTION_TIMEOUT_MS);
     this.stagingCopyConcurrency = Math.max(1, Math.min(8, Math.trunc(options.stagingCopyConcurrency ?? DEFAULT_STAGING_COPY_CONCURRENCY)));
+    this.checkpointUrlTtlSeconds = Math.max(
+      60,
+      Math.min(3_600, Math.trunc(options.checkpointUrlTtlSeconds ?? DEFAULT_CHECKPOINT_URL_TTL_SECONDS)),
+    );
     this.now = options.now ?? Date.now;
   }
 
@@ -430,6 +527,111 @@ export class ComputeOrchestrator {
       throw error;
     }
 
+    return await this.launchJobInstance(approved, {
+      attempt: 1,
+      lifetimeMs: approved.compute.maxLifetimeMs,
+      signal,
+    });
+  }
+
+  private async prepareCheckpointDelivery(
+    job: ComputeJob,
+    checkpoint: ComputePromotedCheckpoint,
+    nextAttempt: number,
+    signal?: AbortSignal,
+  ): Promise<ComposeCheckpointUserDataInput> {
+    const expectedJobPrefix = `checkpoints/${job.id}/`;
+    if (!checkpoint.s3Prefix.startsWith(expectedJobPrefix)) {
+      throw new Error(`Refusing to deliver checkpoint outside job scope (${job.id})`);
+    }
+    let earliestExpiresAt: string | undefined;
+    const filesWithUrls: ComputeCheckpointResumeDelivery['files'] = await Promise.all(
+      checkpoint.files.map(async (file) => {
+        if (!this.options.s3.presignGetObject) return { ...file };
+        const signed = await this.options.s3.presignGetObject(
+          `${checkpoint.s3Prefix}/${file.path}`,
+          this.checkpointUrlTtlSeconds,
+        );
+        if (!earliestExpiresAt || signed.expiresAt < earliestExpiresAt) {
+          earliestExpiresAt = signed.expiresAt;
+        }
+        return { ...file, downloadUrl: signed.url };
+      }),
+    );
+    const delivery: ComputeCheckpointResumeDelivery = {
+      version: 1,
+      jobId: job.id,
+      attempt: checkpoint.attempt,
+      sourceInstanceId: checkpoint.sourceInstanceId,
+      sequence: checkpoint.sequence,
+      s3Bucket: checkpoint.s3Bucket,
+      s3Prefix: checkpoint.s3Prefix,
+      manifestDigest: checkpoint.manifestDigest,
+      files: filesWithUrls,
+      ...(checkpoint.metadata ? { metadata: checkpoint.metadata } : {}),
+      recordedAt: checkpoint.recordedAt,
+      promotedAt: checkpoint.promotedAt,
+      ...(earliestExpiresAt ? { expiresAt: earliestExpiresAt } : {}),
+    };
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(delivery, null, 2));
+    const manifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
+    const manifestS3Key = `checkpoints/${job.id}/resume-attempt-${nextAttempt}.json`;
+    await this.options.s3.putObject(manifestS3Key, manifestBytes, 'application/json', signal);
+    const signedManifest = this.options.s3.presignGetObject
+      ? await this.options.s3.presignGetObject(manifestS3Key, this.checkpointUrlTtlSeconds)
+      : undefined;
+    return {
+      promoted: checkpoint,
+      manifestS3Key,
+      manifestSha256,
+      ...(signedManifest ? { manifestUrl: signedManifest.url } : {}),
+    };
+  }
+
+  private async relaunchReplacementInstance(
+    job: ComputeJob,
+    options: { attempt: number; remainingLifetimeMs: number; signal?: AbortSignal },
+  ): Promise<ComputeJob> {
+    if (this.inFlightLaunches.has(job.id)) {
+      return job;
+    }
+    this.inFlightLaunches.add(job.id);
+    try {
+      let checkpointDelivery: ComposeCheckpointUserDataInput | undefined;
+      if (job.latestCheckpoint) {
+        try {
+          checkpointDelivery = await this.prepareCheckpointDelivery(
+            job,
+            job.latestCheckpoint,
+            options.attempt,
+            options.signal,
+          );
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          return await this.options.store.fail(job.id, `Checkpoint resume delivery preparation failed: ${msg}`);
+        }
+      }
+      return await this.launchJobInstance(job, {
+        attempt: options.attempt,
+        lifetimeMs: options.remainingLifetimeMs,
+        ...(checkpointDelivery ? { checkpoint: checkpointDelivery } : {}),
+        signal: options.signal,
+      });
+    } finally {
+      this.inFlightLaunches.delete(job.id);
+    }
+  }
+
+  private async launchJobInstance(
+    approved: ComputeJob,
+    options: {
+      attempt: number;
+      lifetimeMs: number;
+      checkpoint?: ComposeCheckpointUserDataInput;
+      signal?: AbortSignal;
+    },
+  ): Promise<ComputeJob> {
+    const { attempt, lifetimeMs, checkpoint, signal } = options;
     let plan = await this.planPlacement(approved, signal);
     if (plan.status !== 'ranked' && approved.placementPlan?.status === 'ranked') {
       plan = approved.placementPlan;
@@ -451,8 +653,8 @@ export class ComputeOrchestrator {
     const instanceTypes = [approved.compute.instanceType, ...(approved.compute.fallbackInstanceTypes ?? [])];
 
     const nowMs = this.now();
-    const expiresAtIso = new Date(nowMs + approved.compute.maxLifetimeMs).toISOString();
-    const nextWakeAt = new Date(nowMs + Math.min(this.wakeIntervalMs, approved.compute.maxLifetimeMs)).toISOString();
+    const expiresAtIso = new Date(nowMs + lifetimeMs).toISOString();
+    const nextWakeAt = new Date(nowMs + Math.min(this.wakeIntervalMs, lifetimeMs)).toISOString();
 
     try {
       const instanceProfileArn = this.resolveApprovedInstanceProfileArn(approved.compute.instanceProfileArn);
@@ -461,11 +663,15 @@ export class ComputeOrchestrator {
         artifactsBucket: this.options.artifactsBucket,
         artifactsRegion: this.options.artifactsRegion,
         ...(this.options.trainingRoleId ? { stagingRoleId: this.options.trainingRoleId } : {}),
+        attempt,
+        ...(checkpoint ? { checkpoint } : {}),
       });
 
       const extraTags: Record<string, string> = {
         'hivemind:artifact-prefix': approved.compute.s3ArtifactPrefix,
         'hivemind:workload-kind': approved.workloadKind,
+        'hivemind:spot-attempt': String(attempt),
+        ...(checkpoint ? { 'hivemind:checkpoint-digest': checkpoint.promoted.manifestDigest } : {}),
         ...(this.options.artifactsBucket ? { 'hivemind:artifact-bucket': this.options.artifactsBucket } : {}),
         ...(this.options.artifactsRegion ? { 'hivemind:artifact-region': this.options.artifactsRegion } : {}),
         ...(approved.compute.inputs
@@ -576,6 +782,7 @@ export class ComputeOrchestrator {
                 outcome: 'launched',
               });
               return await this.options.store.recordInstanceLaunched(approved.id, {
+                attempt,
                 region: launched.region,
                 availabilityZone: launched.availabilityZone,
                 instanceId: launched.instanceId,
@@ -722,8 +929,135 @@ export class ComputeOrchestrator {
     }
   }
 
+  /**
+   * Verifies and promotes a completed Spot checkpoint from the interrupted instance's staging
+   * checkpoint folder (`staging/<roleId>:<instanceId>/checkpoints`) into the Control-Plane-owned
+   * per-job prefix (`checkpoints/<jobId>/attempt-<n>`).
+   */
+  private async tryPromoteS3Checkpoint(job: ComputeJob, signal?: AbortSignal): Promise<S3CheckpointPromoteResult> {
+    if (!job.instance) return { status: 'absent' };
+    const currentAttempt = job.instance.attempt ?? (job.instanceHistory?.length ?? 0) + 1;
+    const sourcePrefix = this.options.trainingRoleId
+      ? `${stagingPrefixBase(this.options.trainingRoleId)}${job.instance.instanceId}/checkpoints`
+      : `${job.compute.s3ArtifactPrefix}/checkpoints`;
+
+    let receipt: ReturnType<typeof validateComputeCheckpointReceipt>;
+    try {
+      const raw = await this.options.s3.getObject(`${sourcePrefix}/checkpoint-receipt.json`, undefined, signal);
+      const parsed: unknown = JSON.parse(Buffer.from(raw).toString('utf8'));
+      receipt = validateComputeCheckpointReceipt(parsed, job.id, sourcePrefix);
+      if (job.latestCheckpoint && receipt.sequence <= job.latestCheckpoint.sequence) {
+        return { status: 'absent' };
+      }
+      if (this.options.s3.headObject) {
+        await runWithConcurrency(receipt.files, this.stagingCopyConcurrency, async (file) => {
+          const objKey = `${sourcePrefix}/${file.path}`;
+          const head = await this.options.s3.headObject!(objKey, signal);
+          if (head.contentLength !== file.sizeBytes) {
+            throw new Error(`Checkpoint size mismatch for ${objKey}: expected ${file.sizeBytes}, got ${head.contentLength}`);
+          }
+        });
+      }
+    } catch (error) {
+      if (isAbortOrTransientS3Error(error, signal)) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { status: 'deferred', reason: `S3 checkpoint lookup interrupted at ${sourcePrefix}: ${message}` };
+      }
+      return { status: 'absent' };
+    }
+
+    const targetPrefix = computeCheckpointPrefix(job.id, currentAttempt);
+    const promotionTimeout = AbortSignal.timeout(this.stagingPromotionTimeoutMs);
+    const copySignal = signal ? AbortSignal.any([signal, promotionTimeout]) : promotionTimeout;
+    try {
+      await runWithConcurrency(receipt.files, this.stagingCopyConcurrency, async (file) => {
+        const src = `${sourcePrefix}/${file.path}`;
+        const dst = `${targetPrefix}/${file.path}`;
+        if (this.options.s3.headObject) {
+          try {
+            const existing = await this.options.s3.headObject(dst, copySignal);
+            if (existing.contentLength === file.sizeBytes) {
+              return;
+            }
+          } catch (headError) {
+            if (isAbortOrTransientS3Error(headError, copySignal)) throw headError;
+          }
+        }
+        if (this.options.s3.copyObject) {
+          await this.options.s3.copyObject(src, dst, copySignal);
+        } else {
+          const bytes = await this.options.s3.getObject(src, file.sha256, copySignal);
+          if (bytes.byteLength !== file.sizeBytes) {
+            throw new Error(`Checkpoint size mismatch for ${src}: expected ${file.sizeBytes}, got ${bytes.byteLength}`);
+          }
+          await this.options.s3.putObject(dst, bytes, 'application/octet-stream', copySignal);
+        }
+      });
+
+      const promotedAt = new Date(this.now()).toISOString();
+      const promotedReceipt = {
+        ...receipt,
+        attempt: currentAttempt,
+        instanceId: job.instance.instanceId,
+        s3Prefix: targetPrefix,
+      };
+      await this.options.s3.putObject(
+        `${targetPrefix}/checkpoint-receipt.json`,
+        new TextEncoder().encode(JSON.stringify(promotedReceipt, null, 2)),
+        'application/json',
+        copySignal,
+      );
+      return {
+        status: 'promoted',
+        checkpoint: {
+          attempt: currentAttempt,
+          sourceInstanceId: job.instance.instanceId,
+          sequence: receipt.sequence,
+          s3Bucket: receipt.s3Bucket,
+          s3Prefix: targetPrefix,
+          manifestDigest: receipt.manifestDigest,
+          files: receipt.files,
+          ...(receipt.metadata ? { metadata: receipt.metadata } : {}),
+          recordedAt: receipt.recordedAt,
+          promotedAt,
+        },
+      };
+    } catch (error) {
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+      console.error(JSON.stringify({
+        event: 'hivemind.compute_checkpoint_promote.error',
+        jobId: job.id,
+        attempt: currentAttempt,
+        checkpointFiles: receipt.files.length,
+        aborted: copySignal.aborted,
+        message,
+      }));
+      return { status: 'deferred', reason: message };
+    }
+  }
+
   async wakeJob(jobId: string, signal?: AbortSignal): Promise<ComputeJob> {
     let job = await this.options.store.get(jobId);
+    if (job.status === 'queued' && (job.spotRetryCount ?? 0) > 0 && !job.instance) {
+      const budgets = computeRemainingSpotBudgets(job);
+      if (budgets.remainingLifetimeMs < MIN_REPLACEMENT_LIFETIME_MS) {
+        return await this.options.store.fail(
+          job.id,
+          `EC2 Spot replacement skipped: remaining maxLifetimeMs (${budgets.remainingLifetimeMs}ms) is below minimum (${MIN_REPLACEMENT_LIFETIME_MS}ms)`,
+        );
+      }
+      if (budgets.remainingCostMicros < budgets.minReplacementCostMicros) {
+        return await this.options.store.fail(
+          job.id,
+          `EC2 Spot replacement skipped: remaining budget (${budgets.remainingCostMicros} micros) is below minimum replacement cost (${budgets.minReplacementCostMicros} micros)`,
+        );
+      }
+      return await this.relaunchReplacementInstance(job, {
+        attempt: (job.instanceHistory?.length ?? 0) + 1,
+        remainingLifetimeMs: budgets.remainingLifetimeMs,
+        signal,
+      });
+    }
     const needsWake = job.status === 'running';
     const needsSettlementWake = Boolean(job.instance && job.cost.settledMicros === null);
     if (!job.instance || (!needsWake && !needsSettlementWake)) {
@@ -780,6 +1114,60 @@ export class ComputeOrchestrator {
       if (receiptResult.status === 'loaded') {
         job = await this.options.store.recordArtifactReceipt(job.id, receiptResult.receipt);
       }
+    }
+
+    const eligibleSpotInterruption =
+      isEnded &&
+      !job.receipt &&
+      job.status === 'running' &&
+      job.cost.settledMicros === null &&
+      !forcedReason &&
+      !job.instance?.forcedTerminationReason &&
+      receiptResult.status === 'absent' &&
+      isSpotInterruptionTermination(described) &&
+      (job.compute.maxSpotRetries ?? 0) > 0;
+
+    if (eligibleSpotInterruption) {
+      const cpResult = await this.tryPromoteS3Checkpoint(job, signal);
+      if (cpResult.status === 'deferred') {
+        const priorDefers = job.diagnostics.filter((d) => d.startsWith('Spot checkpoint promotion deferred')).length;
+        if (priorDefers < MAX_STAGING_PROMOTION_DEFERS) {
+          const retryAt = new Date(nowMs + Math.min(this.wakeIntervalMs, STAGING_DEFER_RETRY_MS)).toISOString();
+          return await this.options.store.recordWakeUpdate(job.id, {
+            state: effectiveState,
+            nextWakeAt: retryAt,
+            diagnostic: `Spot checkpoint promotion deferred (attempt ${priorDefers + 1}/${MAX_STAGING_PROMOTION_DEFERS}, will retry): ${cpResult.reason.slice(0, 300)}`,
+          });
+        }
+        const endedMs = vanished ? Math.min(nowMs, expiresAtMs) : (knownEndMs ?? nowMs);
+        const settlement = calculateActualCostMicros(job, endedMs);
+        job = await this.options.store.settleCost(job.id, settlement);
+        return await this.options.store.fail(
+          job.id,
+          `Spot checkpoint promotion failed after ${MAX_STAGING_PROMOTION_DEFERS} attempts: ${cpResult.reason.slice(0, 300)}`,
+        );
+      }
+
+      const endedMs = vanished ? Math.min(nowMs, expiresAtMs) : (knownEndMs ?? nowMs);
+      const singleSettlement = calculateSingleInstanceCostMicros(job, endedMs);
+      const retryDecision = await this.options.store.recordSpotInterruptionForRetry(job.id, {
+        instanceId: job.instance!.instanceId,
+        finalState: effectiveState,
+        endedAt: new Date(endedMs).toISOString(),
+        stateReason: described.stateReason,
+        stateReasonCode: described.stateReasonCode ?? null,
+        attemptSeconds: singleSettlement.instanceSeconds,
+        attemptCostMicros: singleSettlement.actualCostMicros,
+        promotedCheckpoint: cpResult.status === 'promoted' ? cpResult.checkpoint : null,
+      });
+      if (!retryDecision.shouldRelaunch) {
+        return retryDecision.job;
+      }
+      return await this.relaunchReplacementInstance(retryDecision.job, {
+        attempt: retryDecision.nextAttempt,
+        remainingLifetimeMs: retryDecision.remainingLifetimeMs,
+        signal,
+      });
     }
 
     if (isEnded && job.cost.settledMicros === null) {
