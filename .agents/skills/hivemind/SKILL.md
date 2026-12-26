@@ -1,11 +1,18 @@
 ---
 name: hivemind
-description: HIVEMIND의 AWS 단일 경로에서 SW 전달 작업, Model Factory 학습·공개 작업, 병렬 에이전트 협업 세션을 등록하고, 사용자가 요청한 승인·취소·결과 조회를 Codex·Claude Code 앱과 CLI에서 수행한다. 일반 로컬 코드 작업이나 AWS 배포에는 사용하지 않는다.
+description: HIVEMIND의 AWS 단일 경로에서 SW 전달 작업, 컴퓨팅·모델 학습·공개 작업, 병렬 에이전트 협업 세션을 등록하고, 사용자가 요청한 승인·취소·결과 조회를 Codex·Claude Code 앱과 CLI에서 수행한다. 일반 로컬 코드 작업이나 AWS 배포에는 사용하지 않는다.
 ---
 
 # HIVEMIND 작업 관제 (AWS 단일 경로)
 
-웹을 열지 않고 프로젝트의 `hivemind` MCP 서버를 사용한다. 기본 프로필은 AWS Control Plane의 도구 35개를 한 서버로 제공한다. 상태 조회 1개, Control Plane 기동·종료 2개, SW 전달 7개, Model Factory 10개, 협업 10개, 최소 권한 AWS 자격 증명 발급 1개, 자율 트리거 4개다. `hivemind_autonomy_trigger_enable`은 사람 확인 없이 워커·학습·병합을 일으키므로 사용자가 명시적으로 지시했을 때만 호출한다. 폐기된 Cloudflare 경로의 도구는 기본 프로필에 없다.
+웹을 열지 않고 HIVEMIND MCP 서버를 사용한다. 서버 이름은 등록 위치에 따라 다르다.
+
+- `hivemind`: 현재 저장소의 프로젝트 설정으로 등록한 서버다. HIVEMIND 저장소에서는 운영자 권한으로 동작한다. HIVEMIND에 호스팅된 다른 프로젝트에서는 보통 `project-agent` 프로필로 동작하며, 그 프로젝트의 작업만 다룰 수 있다.
+- `hivemind-operator`: 사용자 전역 설정으로 등록한 서버다. 운영자 권한으로 모든 프로젝트를 다룬다.
+
+현재 저장소에 `project-agent` 프로필의 `hivemind` 서버가 있으면 그 서버를 먼저 쓴다. 그 서버가 권한이나 도구 부족으로 거절한 일을 `hivemind-operator`로 우회하지 않는다. 사용자가 운영자 권한 사용을 명시적으로 지시했을 때만 바꾼다.
+
+기본 프로필은 AWS Control Plane의 도구 45개를 한 서버로 제공한다. 상태 조회 1개, Control Plane 기동·종료 2개, 프로젝트 관리 6개, 승인 근거 조회 1개, SW 전달 7개, 컴퓨팅 12개, 협업 10개, 최소 권한 AWS 자격 증명 발급 1개, 자율 트리거 5개다. 폐기된 Cloudflare 경로의 도구는 기본 프로필에 없다.
 
 도구가 보이지 않으면 [MCP 서버 안내](../../../apps/mcp-server/README.md)를 확인한다. MCP 연결을 고치려고 사용자 전역 설정이나 원격 인증을 임의로 바꾸지 않는다.
 
@@ -27,7 +34,7 @@ Control Plane은 Fargate Spot에서 상시 운영하므로 평소에는 켜고 �
 
 ## 공통 규칙
 
-- **등록은 초안만 만든다.** `hivemind_delivery_create`, `hivemind_mf_create`, `hivemind_collab_create`, `hivemind_collab_add_subtask`는 워커나 인스턴스를 기동하지 않는다.
+- **등록은 초안만 만든다.** `hivemind_delivery_create`, `hivemind_compute_create`, `hivemind_collab_create`, `hivemind_collab_add_subtask`는 워커나 인스턴스를 기동하지 않는다.
 - **아래 도구는 사용자의 명시적 지시가 있을 때만 호출한다.** 과금, 실제 모델 호출, 외부 공개 중 하나 이상을 일으키기 때문이다.
 
 | 도구 | 일으키는 일 |
@@ -35,14 +42,18 @@ Control Plane은 Fargate Spot에서 상시 운영하므로 평소에는 켜고 �
 | `hivemind_control_plane_start` | Control Plane Fargate 작업 기동(과금), 로컬 SSM 터널 열기 |
 | `hivemind_control_plane_stop`의 `force: true` | 진행 중인 작업이 있어도 Control Plane 종료 |
 | `hivemind_delivery_approve` | Fargate Spot 워커 기동, 실제 모델 호출, 검증 통과 시 Draft PR 생성 |
-| `hivemind_mf_approve_training` | 중앙 예산 예약, EC2 스팟 인스턴스 기동 |
-| `hivemind_mf_dispatch_verifier` | 독립 검증기 Fargate Spot 작업 기동 |
-| `hivemind_mf_approve_release` | Hugging Face 저장소에 산출물 공개 |
+| `hivemind_compute_approve` | 중앙 예산 예약, EC2 스팟 인스턴스 기동 |
+| `hivemind_compute_request_approval` | 프로젝트 승인 정책 평가. 자동 승인 기준을 모두 충족하면 확인 없이 바로 EC2 스팟 인스턴스 기동 |
+| `hivemind_compute_dispatch_verifier` | 독립 검증기 Fargate Spot 작업 기동 |
+| `hivemind_compute_approve_release`, `hivemind_compute_publish_release` | Hugging Face 또는 S3에 산출물 공개 |
 | `hivemind_collab_fan_out` | 하위 작업마다 Fargate Spot 워커 기동, 실제 모델 호출 |
 | `hivemind_collab_run_orchestrator` | Control Plane 안에서 실제 모델 호출 |
 | `hivemind_delivery_human_decision` | Draft PR에 대한 사람의 승인·반려 기록 |
-| `hivemind_delivery_cancel`, `hivemind_mf_cancel` | 실행 중단, 인스턴스 종료 |
+| `hivemind_delivery_cancel`, `hivemind_compute_cancel` | 실행 중단, 인스턴스 종료 |
 | `hivemind_collab_complete` | 세션 종료. `failed`·`cancelled`는 실행 중인 워커를 중지 |
+| `hivemind_autonomy_trigger_enable`, `hivemind_autonomy_recover_trigger` | 주기 트리거를 켜거나 재개. 이후 사람 확인 없이 워커 기동, 학습, 자동 병합 |
+| `hivemind_autonomy_trigger_configure`, `hivemind_autonomy_trigger_disable` | 주기 트리거의 설정 변경 또는 중지 |
+| `hivemind_project_register`, `hivemind_project_set_status` | 프로젝트 등록, 또는 프로젝트의 실행과 토큰 인증 정지·재개 |
 
 - "초안만", "등록만", "실행하지 마"는 승인이 아니다. 현재 대화에서 사용자가 해당 실행을 이미 요청했다면 같은 확인을 반복하지 않는다.
 - 호스트의 도구 승인 화면과 HIVEMIND의 실행 승인은 서로 다른 경계다. 초안 생성에 대한 호스트 승인을 실행 의도로 확대하지 않는다.
@@ -62,16 +73,16 @@ Control Plane은 Fargate Spot에서 상시 운영하므로 평소에는 켜고 �
 
 보고할 때는 반환된 상태, 검증 증명의 통과 여부, 검증 트리 해시와 PR 트리 해시의 일치 여부만 근거로 삼는다. 실행 중 상태나 모델의 "성공" 문구를 검증 통과로 해석하지 않는다.
 
-## Model Factory 작업 (`hivemind_mf_*`)
+## 컴퓨팅 작업 (`hivemind_compute_*`)
 
-EC2 스팟 인스턴스에서 학습·평가를 실행하고, 사람이 승인하면 산출물을 공개한다.
+EC2 스팟 인스턴스에서 CPU·GPU 계산, 학습, 데이터 구축, 평가를 실행하고, 사람이 승인하면 산출물을 공개한다. Model Factory(모델 학습·공개 프로젝트)의 작업도 이 도구를 쓴다. 특정 프로젝트의 작업이면 `hivemind_project_list`로 확인한 `projectId`를 전달한다.
 
-1. `hivemind_mf_ledger`로 남은 중앙 예산을 확인한다.
-2. `hivemind_mf_create`로 초안을 등록한다. 리전, 인스턴스 유형, AMI, 최대 수명, 시간당 상한가, 총비용 상한, 산출물 경로, 공개 정책을 전달한다. 값을 추측하지 않는다. 등록 응답의 `placementPlan`은 스팟 배치 점수 추세로 정한 리전·AZ 시도 순서다. 승인을 요청할 때 첫 리전·AZ와 `placementPlan.status`를 사용자에게 함께 보여 준다. `status`가 `ranked`가 아니면 그 이유(`note`)도 알린다.
-3. 사용자가 학습을 지시했으면 `hivemind_mf_approve_training`을 호출한다. 예산이 부족하면 서버가 거절한다.
-4. `hivemind_mf_get`으로 인스턴스 상태, 만료 시각, 비용 예약·정산, S3 영수증을 조회한다.
-5. 작업이 `evaluating`이 되면, 사용자가 지시했을 때 `hivemind_mf_dispatch_verifier`로 독립 검증기를 기동한다. 검증기는 산출물과 고정 입력의 해시를 확인하고 승인된 `releaseCheckCommand`를 실행한 뒤 결과를 직접 보고한다. 검사가 통과하면 작업이 `awaiting_release_approval`이 되고, 실패하면 `failed`가 된다.
-6. 사용자가 공개를 지시했으면 `hivemind_mf_approve_release`를 호출한다.
+1. `hivemind_compute_ledger`로 남은 중앙 예산을 확인한다.
+2. `hivemind_compute_create`로 초안을 등록한다. 리전, 인스턴스 유형, AMI, 최대 수명, 시간당 상한가, 총비용 상한, 산출물 경로, 공개 정책을 전달한다. 값을 추측하지 않는다. 등록 응답의 `placementPlan`은 스팟 배치 점수 추세로 정한 리전·AZ 시도 순서다. 승인을 요청할 때 첫 리전·AZ와 `placementPlan.status`를 사용자에게 함께 보여 준다. `status`가 `ranked`가 아니면 그 이유(`note`)도 알린다.
+3. 사용자가 실행을 지시했으면 `hivemind_compute_approve`를 호출한다. 예산이 부족하면 서버가 거절한다.
+4. `hivemind_compute_get`으로 인스턴스 상태, 만료 시각, 비용 예약·정산, S3 영수증을 조회한다. 실패했으면 `hivemind_compute_diagnostics`로 로그 요약과 최초 오류를 확인한다.
+5. 작업이 `evaluating`이 되면, 사용자가 지시했을 때 `hivemind_compute_dispatch_verifier`로 독립 검증기를 기동한다. 검증기는 산출물과 고정 입력의 해시를 확인하고 승인된 `releaseCheckCommand`를 실행한 뒤 결과를 직접 보고한다. 검사가 통과하면 작업이 `awaiting_release_approval`이 되고, 실패하면 `failed`가 된다.
+6. 사용자가 공개를 지시했으면 `hivemind_compute_approve_release`를 호출한다.
 
 비용 값의 의미를 구분해 보고한다. `reservedMicros`는 예약 상한이다. `settledMicros`는 실행 시간에 시간당 상한가를 곱한 추정치이며 실제 청구액이 아니다. `null`은 미정산이다. 배포 전 검사 결과의 `attestationSource`가 `operator_self_reported`이면 HIVEMIND가 독립적으로 검증한 값이 아니라고 함께 알린다.
 
@@ -88,6 +99,10 @@ EC2 스팟 인스턴스에서 학습·평가를 실행하고, 사람이 승인�
 6. 사용자가 세션을 끝내라고 하면 `hivemind_collab_complete`를 호출한다. `completed`는 `running` 하위 작업이 남아 있으면 거절된다. 그때는 정리하거나, 사용자가 원하면 `cancelled`로 끝낸다.
 
 하위 작업이 `running`인 것은 워커가 배정됐다는 뜻이며 진행 중임을 보장하지 않는다.
+
+## 프로젝트와 승인 근거
+
+`hivemind_project_list`와 `hivemind_project_get`은 등록된 프로젝트의 정책, 예산, 허용 저장소를 조회한다. `hivemind_approval_list`는 자동 승인, 수동 승인, 거부의 판단 근거를 조회한다. 대상 프로젝트가 등록되어 있지 않으면 임의로 등록하지 않고 사용자에게 알린다. 등록 절차는 [프로젝트 호스팅 안내](../../../docs/guides/project-hosting.md)에 있다.
 
 ## 예전 Cloudflare 도구
 
