@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { callControlPlane, callErrorResult, LAUNCH_CALL_TIMEOUT_MS } from './control-plane-call.js';
 import { COMPUTE_WORKLOAD_KINDS } from '../../../packages/contracts/src/compute.js';
 
 export interface ComputeMcpOptions {
@@ -38,31 +39,21 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
     return value;
   };
 
-  async function api(path: string, signal: AbortSignal, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const encoded = body === undefined ? undefined : JSON.stringify(body);
-    if (encoded && Buffer.byteLength(encoded) > 131_072) throw new Error(TOOL_ERROR);
-    const response = await fetchImpl(new URL(path, options.apiUrl), {
-      method: body === undefined ? 'GET' : 'POST',
-      redirect: 'error',
-      headers: {
-        authorization: `Bearer ${options.operatorToken}`,
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-      },
-      ...(encoded === undefined ? {} : { body: encoded }),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-    });
-    if (!response.ok) throw new Error(TOOL_ERROR);
-    const parsed = (await response.json()) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(TOOL_ERROR);
-    return parsed as Record<string, unknown>;
-  }
+  const api = (
+    path: string,
+    signal: AbortSignal,
+    body?: Record<string, unknown>,
+    timeoutMs = 15_000,
+    unknownHint = 'hivemind_compute_get으로 작업 상태를 확인하세요.',
+  ): Promise<Record<string, unknown>> =>
+    callControlPlane({ ...options, fetchImpl, path, signal, ...(body ? { body } : {}), timeoutMs, maxBodyBytes: 131_072, genericError: TOOL_ERROR, unknownHint });
 
   async function run(work: () => Promise<Record<string, unknown>>): Promise<CallToolResult> {
     try {
       const output = scrub(await work()) as Record<string, unknown>;
       return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
-    } catch {
-      return { isError: true, content: [{ type: 'text', text: TOOL_ERROR }] };
+    } catch (error) {
+      return callErrorResult(error, TOOL_ERROR, redact);
     }
   }
 
@@ -110,16 +101,17 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
       inputSchema: z.strictObject({ jobId }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ jobId: id }, extra) => run(() => api(`/api/compute/jobs/${encodeURIComponent(id)}/wake`, extra.signal, {})),
+    async ({ jobId: id }, extra) => run(() => api(`/api/compute/jobs/${encodeURIComponent(id)}/wake`, extra.signal, {}, LAUNCH_CALL_TIMEOUT_MS)),
   );
 
   server.registerTool(
     'hivemind_compute_create',
     {
       title: 'HIVEMIND Spot 컴퓨팅 작업 초안 등록',
-      description: '프로젝트별 S3 접두사, 동적 AMI·인스턴스 타입·최대 수명·비용 상한과 공개 정책으로 Spot 컴퓨팅 작업 초안만 등록합니다.',
+      description: '프로젝트별 S3 접두사, 동적 AMI·인스턴스 타입·최대 수명·비용 상한과 공개 정책으로 Spot 컴퓨팅 작업 초안만 등록합니다. idempotencyKey를 주면 같은 프로젝트에서 같은 키로 끝나지 않은 작업이 있을 때 새로 만들지 않고 그 작업을 돌려줍니다.',
       inputSchema: z.strictObject({
         projectId: projectIdSchema.optional(),
+        idempotencyKey: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).optional(),
         title: z.string().trim().min(1).max(160),
         workloadId: z.string().trim().min(1).max(120),
         workloadKind: z.enum(COMPUTE_WORKLOAD_KINDS).optional(),
@@ -199,10 +191,11 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
       annotations: mutation,
     },
     async (args, extra) =>
-      run(async () => ({
-        job: await api('/api/compute/jobs', extra.signal, args),
-        launchApproved: false,
-      })),
+      run(async () => {
+        const job = await api('/api/compute/jobs', extra.signal, args, 30_000, 'hivemind_compute_list로 같은 작업이 등록되었는지 확인하세요.');
+        // A job returned for a repeated idempotencyKey may already be approved.
+        return { job, launchApproved: typeof job.approvedAt === 'string' };
+      }),
   );
 
   server.registerTool(
@@ -210,7 +203,7 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
     {
       title: 'HIVEMIND 컴퓨팅 정책 기반 승인 요청 (자동/수동 판단)',
       description:
-        '프로젝트의 승인 정책(approvalPolicy)에 따라 중앙 Control Plane이 자동 승인 또는 수동 승인 요청을 판단하고 건별 근거를 기록합니다. 자동 승인 기준을 모두 충족하고 에이전트가 수동 검토를 요청하지 않으면 즉시 기동합니다.',
+        '프로젝트의 승인 정책(approvalPolicy)에 따라 중앙 Control Plane이 자동 승인 또는 수동 승인 요청을 판단하고 건별 근거를 기록합니다. 자동 승인 기준을 모두 충족하고 에이전트가 수동 검토를 요청하지 않으면 즉시 기동합니다. 이미 승인된 작업에 다시 호출하면 기동하지 않고 현재 상태를 돌려줍니다.',
       inputSchema: z.strictObject({
         jobId,
         approvalFingerprint: hex64,
@@ -225,7 +218,7 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
           approvalFingerprint,
           ...(recommendedOutcome ? { recommendedOutcome } : {}),
           ...(rationale ? { rationale } : {}),
-        }),
+        }, LAUNCH_CALL_TIMEOUT_MS),
       ),
   );
 
@@ -233,7 +226,7 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
     'hivemind_compute_approve',
     {
       title: 'HIVEMIND Spot 컴퓨팅 실행 승인 및 기동',
-      description: '사용자의 명시적 지시에 따라 approvalFingerprint로 예산을 예약하고 EC2 스팟 인스턴스를 기동합니다.',
+      description: '사용자의 명시적 지시에 따라 approvalFingerprint로 예산을 예약하고 EC2 스팟 인스턴스를 기동합니다. 이미 승인된 작업에 다시 호출하면 기동하지 않고 현재 상태를 돌려줍니다. 결과를 알 수 없다는 오류를 받으면 작업을 새로 등록하지 말고 hivemind_compute_get으로 상태를 확인하세요.',
       inputSchema: z.strictObject({
         jobId,
         approvalFingerprint: hex64,
@@ -246,7 +239,7 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
         api(`/api/compute/jobs/${encodeURIComponent(id)}/approve`, extra.signal, {
           approvalFingerprint,
           reason,
-        }),
+        }, LAUNCH_CALL_TIMEOUT_MS),
       ),
   );
 
@@ -259,7 +252,7 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
       annotations: { ...mutation, openWorldHint: true },
     },
     async ({ jobId: id }, extra) =>
-      run(() => api(`/api/compute/jobs/${encodeURIComponent(id)}/dispatch-verifier`, extra.signal, {})),
+      run(() => api(`/api/compute/jobs/${encodeURIComponent(id)}/dispatch-verifier`, extra.signal, {}, 45_000)),
   );
 
   if (!options.agent) server.registerTool(
@@ -306,7 +299,7 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
     async ({ jobId: id, maxBytes }, extra) =>
       run(() => {
         const qs = maxBytes !== undefined ? `?maxBytes=${maxBytes}` : '';
-        return api(`/api/compute/jobs/${encodeURIComponent(id)}/diagnostics${qs}`, extra.signal);
+        return api(`/api/compute/jobs/${encodeURIComponent(id)}/diagnostics${qs}`, extra.signal, undefined, 30_000);
       }),
   );
 
@@ -322,6 +315,6 @@ export function registerComputeOperatorTools(server: McpServer, options: Compute
       annotations: { ...mutation, destructiveHint: true },
     },
     async ({ jobId: id, reason }, extra) =>
-      run(() => api(`/api/compute/jobs/${encodeURIComponent(id)}/cancel`, extra.signal, { reason })),
+      run(() => api(`/api/compute/jobs/${encodeURIComponent(id)}/cancel`, extra.signal, { reason }, 45_000)),
   );
 }

@@ -328,6 +328,10 @@ export interface ComputeJob {
   waitReason: ComputeWaitReason;
   diagnostics: string[];
   approvalFingerprint: string;
+  /** Caller-chosen key: while this job is unfinished, the same key in the same project returns it instead of a new job. */
+  idempotencyKey?: string;
+  /** Set on a failed job whose launch got no answer from EC2: until this time an unrecorded instance may run. */
+  launchOutcomeUnknownUntil?: string;
   compute: ComputeSpec;
   releasePolicy: ComputeReleasePolicy;
   cost: ComputeCostRecord;
@@ -359,6 +363,8 @@ export interface ComputeJob {
 
 export interface CreateComputeJob {
   projectId?: string;
+  /** Optional duplicate guard. Not part of the approval fingerprint. */
+  idempotencyKey?: string;
   title: string;
   workloadId: string;
   workloadKind?: ComputeWorkloadKind;

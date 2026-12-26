@@ -102,6 +102,20 @@ export function normalizeComputeJob(raw: ComputeJob): ComputeJob {
   };
 }
 
+/**
+ * True when this job was already approved with the same fingerprint. Repeating that approval is answered with
+ * the current job and never launches again. A cancelled job is excluded: the caller must see the refusal.
+ */
+export function isRepeatedLaunchApproval(job: ComputeJob, approvalFingerprint: unknown): boolean {
+  return (
+    job.status !== 'awaiting_launch_approval' &&
+    job.status !== 'cancelled' &&
+    job.approvedAt !== null &&
+    typeof approvalFingerprint === 'string' &&
+    approvalFingerprint.trim().toLowerCase() === job.approvalFingerprint
+  );
+}
+
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -934,7 +948,19 @@ export class ComputeStore {
   }
 
   async create(input: CreateComputeJob, policyContext: ComputeCreatePolicyContext = {}): Promise<ComputeJob> {
+    return (await this.createOrReuse(input, policyContext)).job;
+  }
+
+  /** Creates a draft, or returns the unfinished job that already holds the same `idempotencyKey` in the project. */
+  async createOrReuse(
+    input: CreateComputeJob,
+    policyContext: ComputeCreatePolicyContext = {},
+  ): Promise<{ job: ComputeJob; reused: boolean }> {
     return this.tx(() => {
+      const idempotencyKey = input.idempotencyKey === undefined ? undefined : text(input.idempotencyKey, 'idempotencyKey', 128);
+      if (idempotencyKey !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(idempotencyKey)) {
+        throw new DomainError('Invalid idempotencyKey', 400);
+      }
       const projectId =
         input.projectId === undefined || input.projectId === DEFAULT_PROJECT_ID
           ? DEFAULT_PROJECT_ID
@@ -992,6 +1018,23 @@ export class ComputeStore {
         compute,
         releasePolicy,
       });
+      if (idempotencyKey !== undefined) {
+        const existing = [...this.txState().docs.values()]
+          .map(normalizeComputeJob)
+          .find(
+            (j) =>
+              j.projectId === projectId &&
+              j.idempotencyKey === idempotencyKey &&
+              (!TERMINAL_STATUSES.has(j.status) || Date.parse(j.launchOutcomeUnknownUntil ?? '') > this.now()),
+          );
+        if (existing) {
+          // The fingerprint leaves out some launch settings (subnet, security groups, instance profile).
+          if (existing.approvalFingerprint !== approvalFingerprint || JSON.stringify(existing.compute) !== JSON.stringify(compute)) {
+            throw new DomainError(`idempotencyKey is already used by unfinished job ${existing.id} with a different specification`, 409);
+          }
+          return { job: existing, reused: true };
+        }
+      }
       const at = this.timestamp();
       const job: ComputeJob = {
         id: `cmp-${randomUUID()}`,
@@ -1005,6 +1048,7 @@ export class ComputeStore {
         waitReason: 'awaiting_launch_approval',
         diagnostics: [],
         approvalFingerprint,
+        ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
         compute,
         releasePolicy,
         cost: {
@@ -1046,18 +1090,35 @@ export class ComputeStore {
         },
         projectId,
       );
-      return saved;
+      return { job: saved, reused: false };
     });
   }
 
+  /** Approves a waiting job. A job in any other state is refused, including one that is already approved. */
   async approveLaunch(
     id: string,
     approvalFingerprint: string,
     reason: string,
     budgetContext: ComputeApprovalBudgetContext = {},
   ): Promise<ComputeJob> {
-    const result = await this.tx((): { ok: true; job: ComputeJob } | { ok: false; error: DomainError } => {
+    const { job, alreadyApproved } = await this.approveLaunchOnce(id, approvalFingerprint, reason, budgetContext);
+    if (alreadyApproved) throw new DomainError(`Cannot approve launch in state ${job.status}`, 409);
+    return job;
+  }
+
+  /**
+   * Approves a waiting job, or reports that the same approval was already given. Exactly one of several
+   * concurrent callers gets `alreadyApproved: false`; only that caller may launch an instance.
+   */
+  async approveLaunchOnce(
+    id: string,
+    approvalFingerprint: string,
+    reason: string,
+    budgetContext: ComputeApprovalBudgetContext = {},
+  ): Promise<{ job: ComputeJob; alreadyApproved: boolean }> {
+    const result = await this.tx((): { ok: true; job: ComputeJob; alreadyApproved: boolean } | { ok: false; error: DomainError } => {
       const job = this.load(id);
+      if (isRepeatedLaunchApproval(job, approvalFingerprint)) return { ok: true, job, alreadyApproved: true };
       if (job.status !== 'awaiting_launch_approval') {
         throw new DomainError(`Cannot approve launch in state ${job.status}`, 409);
       }
@@ -1160,10 +1221,10 @@ export class ComputeStore {
         },
         saved.projectId,
       );
-      return { ok: true, job: saved };
+      return { ok: true, job: saved, alreadyApproved: false };
     });
     if (!result.ok) throw result.error;
-    return result.job;
+    return { job: result.job, alreadyApproved: result.alreadyApproved };
   }
 
   async recordInstanceLaunched(
@@ -1849,7 +1910,15 @@ export class ComputeStore {
     });
   }
 
-  async fail(id: string, reason: string, diagnostic?: string): Promise<ComputeJob> {
+  async recordDiagnostic(id: string, diagnostic: string): Promise<ComputeJob> {
+    return this.tx(() => {
+      const job = this.load(id);
+      job.diagnostics.push(text(clip(diagnostic, 1000), 'diagnostic', 1000));
+      return this.save(job);
+    });
+  }
+
+  async fail(id: string, reason: string, diagnostic?: string, launchOutcomeUnknownUntil?: string): Promise<ComputeJob> {
     return this.tx(() => {
       const job = this.load(id);
       if (TERMINAL_STATUSES.has(job.status)) {
@@ -1860,6 +1929,7 @@ export class ComputeStore {
       job.waitReason = null;
       job.nextWakeAt = null;
       job.failureReason = cleanReason;
+      if (launchOutcomeUnknownUntil) job.launchOutcomeUnknownUntil = launchOutcomeUnknownUntil;
       const cleanDiagnostic = diagnostic ? clip(diagnostic, 1000) : '';
       job.diagnostics.push(cleanDiagnostic ? text(cleanDiagnostic, 'diagnostic', 1000) : cleanReason);
       if (!job.instance && job.cost.settledMicros === null) {
