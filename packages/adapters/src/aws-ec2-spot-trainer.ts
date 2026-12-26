@@ -150,6 +150,23 @@ export interface AwsEc2SpotTrainerOptions {
   now?: () => number;
 }
 
+/** EC2 answered with an error. The request is known to have been refused, except for the codes below. */
+class Ec2ResponseError extends Error {
+  constructor(message: string, readonly outcomeUnknown: boolean) {
+    super(message);
+  }
+}
+/** No complete answer from EC2 (timeout, reset connection). The request may or may not have been carried out. */
+class Ec2NoResponseError extends Error {}
+// InsufficientInstanceCapacity is also an HTTP 500, so the status code alone does not tell the two apart.
+const UNKNOWN_OUTCOME_CODES = /^(?:InternalError|InternalFailure|ServiceUnavailable|Unavailable|HTTP_5\d\d)$/;
+/** After an unanswered launch, only these answers to the repeat prove that the first request started nothing. */
+const LAUNCH_REFUSED = /\((?:InsufficientInstanceCapacity|MaxSpotInstanceCountExceeded|SpotMaxPriceTooLow|Unsupported|InvalidAMIID[A-Za-z.]*)\)/;
+const LAUNCH_REQUEST_TIMEOUT_MS = 8_000;
+
+/** An instance may or may not be running. The caller must not treat this as a failed launch. */
+export class Ec2LaunchOutcomeUnknownError extends Error {}
+
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -362,21 +379,56 @@ export class AwsEc2SpotTrainer implements Ec2SpotTrainerPort {
       nowMs: this.now(),
     });
 
-    const response = await this.fetchImpl(`https://${host}/`, {
-      method: 'POST',
-      redirect: 'error',
-      headers,
-      body: encoded,
-      signal: signal ?? AbortSignal.timeout(20_000),
-    });
-
-    const xml = await response.text();
+    let response: Response;
+    let xml: string;
+    try {
+      response = await this.fetchImpl(`https://${host}/`, {
+        method: 'POST',
+        redirect: 'error',
+        headers,
+        body: encoded,
+        signal: signal ?? AbortSignal.timeout(20_000),
+      });
+      xml = await response.text();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Ec2NoResponseError(`AWS EC2 ${params.Action ?? 'request'} got no response: ${detail}`, { cause: error });
+    }
     if (!response.ok) {
       const code = firstTagValue(xml, 'Code') ?? `HTTP_${response.status}`;
       const message = firstTagValue(xml, 'Message') ?? xml.slice(0, 400);
-      throw new Error(`AWS EC2 ${params.Action ?? 'request'} failed (${code}): ${message}`);
+      throw new Ec2ResponseError(`AWS EC2 ${params.Action ?? 'request'} failed (${code}): ${message}`, UNKNOWN_OUTCOME_CODES.test(code));
     }
     return xml;
+  }
+
+  /**
+   * Sends RunInstances so that one call starts at most one instance. The request has its own time limit
+   * instead of the caller's signal, and carries a client token. When the outcome is unknown, the same request
+   * is sent once more: EC2 then returns the instance the first request started, or starts it now. If that is
+   * not answered either, the instance is looked up by the token.
+   */
+  private async runInstancesOnce(region: string, params: Record<string, string>): Promise<string> {
+    const token = sha256Hex(JSON.stringify([region, params]));
+    const request = { ...params, ClientToken: token };
+    for (let retried = false; ; retried = true) {
+      try {
+        return await this.callEc2Query(region, request, AbortSignal.timeout(LAUNCH_REQUEST_TIMEOUT_MS));
+      } catch (error) {
+        const unknown = error instanceof Ec2NoResponseError || (error instanceof Ec2ResponseError && error.outcomeUnknown);
+        const message = error instanceof Error ? error.message : String(error);
+        if (retried ? LAUNCH_REFUSED.test(message) : !unknown) throw error;
+        if (retried) {
+          const found = await this.callEc2Query(
+            region,
+            { Action: 'DescribeInstances', 'Filter.1.Name': 'client-token', 'Filter.1.Value.1': token },
+            AbortSignal.timeout(5_000),
+          ).catch(() => '');
+          if (extractTopLevelInstances(region, found).length > 0) return found;
+          throw new Ec2LaunchOutcomeUnknownError(`EC2 launch outcome unknown in ${region}: an instance may be running, check the tag hivemind:job-id. ${message}`);
+        }
+      }
+    }
   }
 
   async launchSpotInstance(input: LaunchSpotInstanceInput, signal?: AbortSignal): Promise<LaunchedSpotInstance> {
@@ -450,7 +502,7 @@ export class AwsEc2SpotTrainer implements Ec2SpotTrainerPort {
       params['BlockDeviceMapping.1.Ebs.DeleteOnTermination'] = 'true';
     }
 
-    const xml = await this.callEc2Query(input.region, params, signal);
+    const xml = await this.runInstancesOnce(input.region, params);
     const instances = extractTopLevelInstances(input.region, xml);
     const first = instances[0];
     if (!first) {

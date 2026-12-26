@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { callControlPlane, callErrorResult, LAUNCH_CALL_TIMEOUT_MS } from './control-plane-call.js';
 
 export interface DeliveryMcpOptions {
   apiUrl: string;
@@ -36,31 +37,21 @@ export function registerDeliveryOperatorTools(server: McpServer, options: Delive
     return value;
   };
 
-  async function api(path: string, signal: AbortSignal, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const encoded = body === undefined ? undefined : JSON.stringify(body);
-    if (encoded && Buffer.byteLength(encoded) > 131_072) throw new Error(TOOL_ERROR);
-    const response = await fetchImpl(new URL(path, options.apiUrl), {
-      method: body === undefined ? 'GET' : 'POST',
-      redirect: 'error',
-      headers: {
-        authorization: `Bearer ${options.operatorToken}`,
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-      },
-      ...(encoded === undefined ? {} : { body: encoded }),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-    });
-    if (!response.ok) throw new Error(TOOL_ERROR);
-    const parsed = (await response.json()) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(TOOL_ERROR);
-    return parsed as Record<string, unknown>;
-  }
+  const api = (
+    path: string,
+    signal: AbortSignal,
+    body?: Record<string, unknown>,
+    timeoutMs = 10_000,
+    unknownHint = 'hivemind_delivery_get으로 작업 상태를 확인하세요.',
+  ): Promise<Record<string, unknown>> =>
+    callControlPlane({ ...options, fetchImpl, path, signal, ...(body ? { body } : {}), timeoutMs, maxBodyBytes: 131_072, genericError: TOOL_ERROR, unknownHint });
 
   async function run(work: () => Promise<Record<string, unknown>>): Promise<CallToolResult> {
     try {
       const output = scrub(await work()) as Record<string, unknown>;
       return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
-    } catch {
-      return { isError: true, content: [{ type: 'text', text: TOOL_ERROR }] };
+    } catch (error) {
+      return callErrorResult(error, TOOL_ERROR, redact);
     }
   }
 
@@ -150,7 +141,7 @@ export function registerDeliveryOperatorTools(server: McpServer, options: Delive
     },
     async (args, extra) =>
       run(async () => ({
-        task: await api('/api/delivery/tasks', extra.signal, args),
+        task: await api('/api/delivery/tasks', extra.signal, args, 45_000, 'hivemind_delivery_list로 같은 작업이 등록되었는지 확인하세요.'),
         executionApproved: false,
       })),
   );
@@ -172,7 +163,7 @@ export function registerDeliveryOperatorTools(server: McpServer, options: Delive
         api(`/api/delivery/tasks/${encodeURIComponent(id)}/approve`, extra.signal, {
           approvalFingerprint,
           reason,
-        }),
+        }, LAUNCH_CALL_TIMEOUT_MS),
       ),
   );
 
@@ -204,7 +195,7 @@ export function registerDeliveryOperatorTools(server: McpServer, options: Delive
       inputSchema: z.strictObject({}),
       annotations: mutation,
     },
-    async (_args, extra) => run(() => api('/api/delivery/reconcile', extra.signal, {})),
+    async (_args, extra) => run(() => api('/api/delivery/reconcile', extra.signal, {}, 45_000)),
   );
 
   server.registerTool(

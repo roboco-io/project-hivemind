@@ -11,7 +11,7 @@ import {
   evaluateComputeReleaseApproval,
   makeOperatorDecisionRecord,
 } from '../../../packages/core/src/approval-policy.js';
-import type { ComputeStore } from '../../../packages/core/src/compute.js';
+import { isRepeatedLaunchApproval, type ComputeStore } from '../../../packages/core/src/compute.js';
 import {
   assertProjectCapability,
   assertProjectComputePrefix,
@@ -213,10 +213,11 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
         ...(candidateRegions.length > 1 ? { candidateRegions } : {}),
         ...(fallbackInstanceTypes.length ? { fallbackInstanceTypes } : {}),
       };
-      const created = await store.create(
+      const { job: created, reused } = await store.createOrReuse(
         { ...body, compute, ...(targetProjectId ? { projectId: targetProjectId } : {}) },
         policyContext,
       );
+      if (reused) return reply.code(200).send(created);
       const job = orchestrator ? await orchestrator.planAtRegistration(created, AbortSignal.timeout(20_000)) : created;
       return reply.code(201).send(job);
     },
@@ -228,6 +229,11 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
     async (request, reply) => {
       const principal = getPrincipal(request);
       const job = await assertJobVisibleToPrincipal(request.params.id, request);
+      if (isRepeatedLaunchApproval(job, request.body?.approvalFingerprint)) {
+        // A repeated request is not a new decision: evaluating it again would count the job's own reservation.
+        const decision = job.approvalDecisions?.filter((d) => d.gate === 'compute_launch').at(-1) ?? null;
+        return reply.code(200).send({ decision, executed: true, alreadyApproved: true, job });
+      }
       const project = job.projectId !== DEFAULT_PROJECT_ID ? await projects.get(job.projectId) : null;
       if (project) assertProjectCapability(project, 'compute');
 
@@ -258,6 +264,14 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
         nowIso: new Date().toISOString(),
       });
 
+      if (decision.outcome !== 'auto_approved') {
+        // A concurrent request may have approved the job after it was read; its reservation then fails this check.
+        const latest = await store.get(job.id);
+        if (isRepeatedLaunchApproval(latest, request.body?.approvalFingerprint)) {
+          const approvedBy = latest.approvalDecisions?.filter((d) => d.gate === 'compute_launch').at(-1) ?? null;
+          return reply.code(200).send({ decision: approvedBy, executed: true, alreadyApproved: true, job: latest });
+        }
+      }
       let updatedJob = await store.recordApprovalDecision(job.id, decision);
       if (decision.outcome === 'auto_approved') {
         const budgetContext = project
@@ -277,7 +291,7 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
               AbortSignal.timeout(30_000),
               budgetContext,
             )
-          : await store.approveLaunch(job.id, request.body.approvalFingerprint, reason, budgetContext);
+          : (await store.approveLaunchOnce(job.id, request.body.approvalFingerprint, reason, budgetContext)).job;
         return reply.code(200).send({ decision, executed: true, job: updatedJob });
       }
       if (decision.outcome === 'manual_approval_required') {
@@ -293,6 +307,7 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
     async (request, reply) => {
       const principal = getPrincipal(request);
       const job = await assertJobVisibleToPrincipal(request.params.id, request);
+      if (isRepeatedLaunchApproval(job, request.body?.approvalFingerprint)) return job;
       const project = job.projectId !== DEFAULT_PROJECT_ID ? await projects.get(job.projectId) : null;
       let budgetContext: { projectBudgetCapMicros?: number; maxSingleJobCostMicros?: number | null } = {};
       if (project) {
@@ -322,6 +337,10 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
           remainingProjectBudgetMicros: ledger.remainingBudgetMicros,
           nowIso: new Date().toISOString(),
         });
+        if (decision.outcome !== 'auto_approved') {
+          const latest = await store.get(job.id);
+          if (isRepeatedLaunchApproval(latest, request.body?.approvalFingerprint)) return latest;
+        }
         await store.recordApprovalDecision(job.id, decision);
         if (decision.outcome !== 'auto_approved') {
           return reply.code(403).send({ error: decision.summary, decision });
@@ -351,7 +370,7 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
           budgetContext,
         );
       }
-      return store.approveLaunch(job.id, request.body.approvalFingerprint, request.body.reason, budgetContext);
+      return (await store.approveLaunchOnce(job.id, request.body.approvalFingerprint, request.body.reason, budgetContext)).job;
     },
   );
 
@@ -392,7 +411,8 @@ export function registerComputeRoutes(app: FastifyInstance, options: ComputeApiO
       } catch (error) {
         if (error instanceof DomainError) throw error;
         const message = error instanceof Error ? error.message : String(error);
-        throw new DomainError(message, /not configured/.test(message) ? 503 : 409);
+        // The launch request may have been carried out, so this is not a refusal (4xx).
+        throw new DomainError(message, 502);
       }
     },
   );

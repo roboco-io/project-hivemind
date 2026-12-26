@@ -11,6 +11,7 @@ import {registerDeliveryOperatorTools} from './delivery.js';
 import {registerComputeOperatorTools} from './compute.js';
 import {registerProjectOperatorTools} from './projects.js';
 import {registerCollabOperatorTools} from './collab.js';
+import { mayResend, safeErrorResult } from './control-plane-call.js';
 import {registerAwsStatusTool} from './aws-status.js';
 import { registerAgentCredentialTools } from './agent-access.js';
 import { registerAutonomyTools } from './autonomy.js';
@@ -87,7 +88,7 @@ class SafeMcpServer extends McpServer {
       send: (message, options) => {
         let outgoing: JSONRPCMessage = message;
         if ('error' in message) outgoing = { jsonrpc: '2.0', id: message.id, error: { code: message.error.code, message: toolError } };
-        else if ('result' in message && message.result.isError === true) outgoing = { ...message, result: { isError: true, content: [{ type: 'text', text: toolError }] } };
+        else if ('result' in message && message.result.isError === true) outgoing = { ...message, result: safeErrorResult(message.result) ?? { isError: true, content: [{ type: 'text', text: toolError }] } };
         return transport.send(outgoing, options);
       },
       get sessionId() { return transport.sessionId; },
@@ -133,7 +134,7 @@ export function createHivemindMcpServer(options: HivemindMcpOptions): McpServer 
         try {
           return await fetchImpl(input, init);
         } catch (error) {
-          if (init?.signal?.aborted) throw error;
+          if (init?.signal?.aborted || !mayResend(init, error)) throw error;
           const reopened = await tunnel.reconnect(60_000).catch(() => null);
           if (reopened?.state !== 'running') throw error;
           return fetchImpl(input, init);
@@ -163,7 +164,7 @@ export function createHivemindMcpServer(options: HivemindMcpOptions): McpServer 
       try {
         return await fetchImpl(input, init);
       } catch (error) {
-        if (!power.configured || !power.alwaysOn || init?.signal?.aborted) throw error;
+        if (!power.configured || !power.alwaysOn || init?.signal?.aborted || !mayResend(init, error)) throw error;
         const reopened = await power.reconnect(60_000).catch(() => null);
         if (reopened?.state !== 'running') throw error;
         return fetchImpl(input, init);

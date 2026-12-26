@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { callControlPlane, callErrorResult } from './control-plane-call.js';
 
 export interface CollabMcpOptions {
   apiUrl: string;
@@ -62,42 +63,27 @@ export function registerCollabOperatorTools(server: McpServer, options: CollabMc
     return scrub;
   };
 
-  async function api(
+  const api = (
     path: string,
     signal: AbortSignal,
     body?: Record<string, unknown>,
     timeoutMs = 15_000,
-  ): Promise<Record<string, unknown>> {
-    const encoded = body === undefined ? undefined : JSON.stringify(body);
-    if (encoded && Buffer.byteLength(encoded) > 64_000) throw new Error(TOOL_ERROR);
-    const response = await fetchImpl(new URL(path, options.apiUrl), {
-      method: body === undefined ? 'GET' : 'POST',
-      redirect: 'error',
-      headers: {
-        authorization: `Bearer ${options.operatorToken}`,
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-      },
-      ...(encoded === undefined ? {} : { body: encoded }),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-    });
-    if (!response.ok) throw new Error(TOOL_ERROR);
-    const parsed = (await response.json()) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(TOOL_ERROR);
-    return parsed as Record<string, unknown>;
-  }
+    unknownHint = 'hivemind_collab_get으로 세션과 하위 작업 상태를 확인하세요.',
+  ): Promise<Record<string, unknown>> =>
+    callControlPlane({ ...options, fetchImpl, path, signal, ...(body ? { body } : {}), timeoutMs, maxBodyBytes: 64_000, genericError: TOOL_ERROR, unknownHint });
 
   async function run(
     work: () => Promise<Record<string, unknown>>,
     extraSecrets: () => string[] = () => [],
   ): Promise<CallToolResult> {
+    const redact = (text: string) =>
+      extraSecrets().filter((s) => s.length > 0).reduce((acc, secret) => acc.replaceAll(secret, '[REDACTED]'), baseRedact(text));
     try {
       const result = await work();
-      const secrets = extraSecrets().filter((s) => s.length > 0);
-      const redact = (text: string) => secrets.reduce((acc, secret) => acc.replaceAll(secret, '[REDACTED]'), baseRedact(text));
       const output = scrubWith(redact)(result) as Record<string, unknown>;
       return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
-    } catch {
-      return { isError: true, content: [{ type: 'text', text: TOOL_ERROR }] };
+    } catch (error) {
+      return callErrorResult(error, TOOL_ERROR, redact);
     }
   }
 

@@ -29,7 +29,7 @@ MCP 서버는 환경 변수 `HIVEMIND_MCP_PROFILE`로 노출할 도구 묶음을
 
 AWS Control Plane은 2026-11-27부터 Fargate Spot에서 작업 1개로 상시 운영하고, API는 SSM 포트 포워딩 터널로만 닿는다. 기본 프로필의 MCP 서버가 터널을 관리한다. 구현은 `src/control-plane-power.ts`에 있다. 동작은 설정 파일의 `mode`로 정한다.
 
-**`always-on`(기본값).** `hivemind_control_plane_start`는 지금 실행 중인 작업으로 터널을 연다. 서비스가 0이면 1로 올린다. 운영자 도구 호출이 연결 실패로 끝나면, 서비스가 1 이상일 때만 터널을 다시 열고 그 호출을 한 번 다시 시도한다. Spot 회수로 작업이 바뀌면 터널이 끊기기 때문이다. 서비스가 0일 때 이 재시도는 서비스를 올리지 않는다. MCP 서버는 유휴 시간이 지나도, 서버가 닫혀도 서비스를 내리지 않는다. `hivemind_control_plane_stop`은 `force: true`일 때만 서비스를 0으로 내린다.
+**`always-on`(기본값).** `hivemind_control_plane_start`는 지금 실행 중인 작업으로 터널을 연다. 서비스가 0이면 1로 올린다. 운영자 도구 호출이 연결 실패로 끝나면, 서비스가 1 이상일 때만 터널을 다시 열고 그 호출을 한 번 다시 시도한다. 이미 전송되었을 수 있는 변경 요청은 다시 보내지 않는다. Spot 회수로 작업이 바뀌면 터널이 끊기기 때문이다. 서비스가 0일 때 이 재시도는 서비스를 올리지 않는다. MCP 서버는 유휴 시간이 지나도, 서버가 닫혀도 서비스를 내리지 않는다. `hivemind_control_plane_stop`은 `force: true`일 때만 서비스를 0으로 내린다.
 
 **`on-demand`.** 2026-11-27 이전의 동작이다. `hivemind_control_plane_start`는 서비스를 1로 올리고, `control-plane` 컨테이너가 실행 상태가 될 때까지 기다린 뒤 터널을 연다. 기동은 과금을 일으키므로 다른 도구가 대신 일으키지 않는다. 기동이 호출 대기 시간(50초)보다 오래 걸리면 `state: starting`을 돌려주고 기동은 계속된다. 기동이 실패하면 이 호출이 올린 서비스만 다시 0으로 내린다. `hivemind_control_plane_stop`은 정리 경로(`POST /api/delivery/reconcile`, 활성 협업 세션의 `reconcile`)를 호출한 뒤 `running` 전달 작업, `training_running` 학습 작업, `running` 협업 하위 작업을 센다. 하나라도 있거나 셀 수 없으면 내리지 않는다. `force: true`는 이 확인을 건너뛴다. 이 서버가 켠 Control Plane은 운영자 도구 호출이 `idleMinutes`(기본 15분) 동안 없으면 같은 확인을 거쳐 내려가고, MCP 서버가 닫힐 때도 내려간다.
 
@@ -93,6 +93,8 @@ R9 행동별 공개 근거로 `parameterHash`, `parametersSubset`, `providerResu
 
 ## Invariants
 
+- 컴퓨팅·전달·협업 도구의 오류는 `outcome`(`rejected`, `not_sent`, `unknown`, `failed`)으로 구분한다. `rejected`는 서버가 준 사유를 비밀 값을 가린 뒤 전달한다 `[src/control-plane-call.ts:callControlPlane]`.
+- 연결이 끊겨 터널을 다시 열어도, 이미 전송되었을 수 있는 변경 요청은 다시 보내지 않는다. 조회와 연결되지 않은 요청만 다시 보낸다 `[src/control-plane-call.ts:mayResend]`.
 - 설정·프로토콜 오류는 일반 문구로 바꾸고, 초안 등록과 실행 승인은 별도 도구다 `[src/server.ts:SafeMcpServer]`, `[src/autonomous.ts:registerAutonomousOperatorTools]`.
 
 ## Side Effects
@@ -137,7 +139,7 @@ AWS_PROFILE=roboco node --import ./infrastructure/aws-runtime/node_modules/tsx/d
 
 운영자 토큰을 클라이언트 설정 파일에 직접 쓰지 않으려면 `HIVEMIND_OPERATOR_TOKEN` 대신 `HIVEMIND_OPERATOR_TOKEN_FILE`에 토큰 파일의 경로를 넣는다. 토큰 파일은 `{"OPERATOR_TOKEN":"<값>"}` 형식의 일반 파일이어야 하고 권한이 정확히 `600`이어야 한다. 조건이 맞지 않으면 MCP 서버는 시작하지 않는다. 두 환경 변수를 함께 설정해도 시작하지 않는다.
 
-토큰이 전달되지 않으면 MCP 서버는 개발용 기본 토큰으로 호출하고, AWS Control Plane은 401을 반환한다. 이때 모든 도구가 같은 일반 오류 문구를 반환하므로 원인이 드러나지 않는다. 설정을 바꾼 뒤에는 클라이언트를 다시 시작해야 한다. 이미 떠 있는 MCP 서버 프로세스는 이전 환경 변수를 계속 쓴다.
+토큰이 전달되지 않으면 MCP 서버는 개발용 기본 토큰으로 호출하고, AWS Control Plane은 401을 반환한다. 이때 컴퓨팅·전달·협업 도구는 `HTTP 401` 거절을 알리고, 나머지 도구는 일반 오류 문구만 반환한다. 설정을 바꾼 뒤에는 클라이언트를 다시 시작해야 한다. 이미 떠 있는 MCP 서버 프로세스는 이전 환경 변수를 계속 쓴다.
 
 실제 AWS `ControlPlaneService` 대상 `HIVEMIND_MCP_PROFILE=delivery` 종단 검증은 `scripts/aws-ssm-mcp-verify.ts`로 재현할 수 있다([검증 기록](../../docs/verification/2026-11-25-phase3-evidence-and-mcp-ssm.md)).
 

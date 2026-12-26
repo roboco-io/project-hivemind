@@ -36,7 +36,7 @@ MCP(Model Context Protocol) 클라이언트가 HIVEMIND의 Cloudflare 작업과 
 - `HIVEMIND_OPERATOR_TOKEN`과 `HIVEMIND_OPERATOR_TOKEN_FILE`은 함께 지정할 수 없다. 토큰 파일은 심볼릭 링크가 아닌 일반 파일이고 권한이 `0600`이며 64000바이트 이하여야 한다 `[server.ts:loadMcpSettings]`.
 - 설정 오류는 원인과 무관하게 `Invalid HIVEMIND MCP configuration.` 한 가지 메시지로만 드러난다.
 - 도구 출력의 모든 문자열은 `redact`를 거친다. 운영자 토큰 값, `Bearer` 뒤의 값, `access_token`·`refresh_token`·`api_key`·`control_token`·`operator_token`·`authorization`·`password`·`secret` 키에 붙은 값을 `[REDACTED]`로 바꾼다 `[server.ts:createHivemindMcpServer]`.
-- 도구 실패와 프로토콜 오류는 `toolError` 한 가지 문구로 바뀐다. SDK의 스키마 오류 내용이 프로토콜 출력에 나가지 않게 하기 위해서다 `[server.ts:SafeMcpServer]`, `[server.ts:run]`.
+- 도구 실패와 프로토콜 오류는 `toolError` 한 가지 문구로 바뀐다. `[control-plane-call.ts:callErrorResult]`가 만든 오류만 예외이며, 비밀 값을 가린 사유와 `outcome`을 그대로 내보낸다. SDK의 스키마 오류 내용이 프로토콜 출력에 나가지 않게 하기 위해서다 `[server.ts:SafeMcpServer]`, `[server.ts:run]`.
 - 작업 ID는 `taskIdPattern`(`cf-` 접두사)과 일치해야 한다. `runtime`이 `cloudflare`인 작업만 반환한다 `[server.ts:cloudTasks]`, `[server.ts:summary]`.
 - `hivemind_create_task`는 초안만 등록한다. 연결 상태가 `ready`가 아니거나, 등록 응답의 상태가 `awaiting_execution_approval`이 아니거나, 저장소·커밋·테스트 프로필이 서버 정책과 다르면 실패로 처리한다. 반환값의 `executionApproved`는 항상 `false`다.
 - 요청 본문은 64000바이트, 응답 본문은 2,000,000바이트를 넘을 수 없다. HTTP 리다이렉트는 오류로 처리한다 `[server.ts:api]`.

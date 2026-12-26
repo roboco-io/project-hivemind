@@ -12,9 +12,11 @@ import type {
   ComputeReleasePublication,
 } from '../../../packages/contracts/src/compute.js';
 import {
+  Ec2LaunchOutcomeUnknownError,
   isSpotInterruptionTermination,
   type Ec2SpotTrainerPort,
   type ExpiredSpotSweepResult,
+  type LaunchedSpotInstance,
 } from '../../../packages/adapters/src/aws-ec2-spot-trainer.js';
 import type { S3ObjectPort } from '../../../packages/adapters/src/aws-s3-artifacts.js';
 import {
@@ -133,7 +135,7 @@ export interface PlacementAttemptRecord {
   region: string;
   subnetId?: string;
   amiId?: string;
-  outcome: 'launched' | 'capacity_failover' | 'ami_lookup_failed' | 'ami_not_in_region' | 'fatal';
+  outcome: 'launched' | 'capacity_failover' | 'quota_exceeded' | 'ami_lookup_failed' | 'ami_not_in_region' | 'fatal';
   detail?: string;
 }
 
@@ -515,7 +517,10 @@ export class ComputeOrchestrator {
     const effectiveBudget = budgetContext ?? (await this.resolveProjectBudget(jobId));
     let approved: ComputeJob;
     try {
-      approved = await this.options.store.approveLaunch(jobId, approvalFingerprint, reason, effectiveBudget);
+      const approval = await this.options.store.approveLaunchOnce(jobId, approvalFingerprint, reason, effectiveBudget);
+      // The first caller launches. A repeated or concurrent approval only reads the job's current state.
+      if (approval.alreadyApproved) return approval.job;
+      approved = approval.job;
     } catch (error) {
       if (error instanceof Error && /cost cap exceeded|budget cap exceeded/i.test(error.message)) {
         await this.options.notify?.(
@@ -683,6 +688,7 @@ export class ComputeOrchestrator {
       };
 
       const attemptErrors: string[] = [];
+      const quotaRegions = new Set<string>();
       for (const instanceType of instanceTypes) {
         // Each fallback type gets its own ranking; its scores differ from the first type's.
         const typePlan =
@@ -751,8 +757,14 @@ export class ComputeOrchestrator {
           let registryAmiTried = false;
           for (let subnetIndex = 0; subnetIndex < orderedSubnets.length; subnetIndex += 1) {
             const subnetId = orderedSubnets[subnetIndex];
+            // The deadline is checked between launch requests, never during one: a launch request that is cut
+            // off may still have started an instance.
+            if (signal?.aborted) {
+              throw new Error(`launch deadline reached after ${attemptErrors.length} placement attempt(s), no instance was started: ${attemptErrors.join(' | ')}`);
+            }
+            let launched: LaunchedSpotInstance;
             try {
-              const launched = await this.options.ec2.launchSpotInstance(
+              launched = await this.options.ec2.launchSpotInstance(
                 {
                   jobId: approved.id,
                   projectId: approved.projectId,
@@ -780,16 +792,6 @@ export class ComputeOrchestrator {
                 ...(subnetId ? { subnetId } : {}),
                 amiId: launched.amiId,
                 outcome: 'launched',
-              });
-              return await this.options.store.recordInstanceLaunched(approved.id, {
-                attempt,
-                region: launched.region,
-                availabilityZone: launched.availabilityZone,
-                instanceId: launched.instanceId,
-                instanceType: launched.instanceType,
-                amiId: launched.amiId,
-                expiresAt: expiresAtIso,
-                nextWakeAt,
               });
             } catch (attemptError) {
               const msg = attemptError instanceof Error ? attemptError.message : String(attemptError);
@@ -823,26 +825,92 @@ export class ComputeOrchestrator {
                 }
                 break;
               }
-              const failover = /InsufficientInstanceCapacity|SpotMaxPriceTooLow|Unsupported|MaxSpotInstanceCountExceeded/i.test(msg);
+              const quotaExceeded = /MaxSpotInstanceCountExceeded/i.test(msg);
+              const failover = quotaExceeded || /InsufficientInstanceCapacity|SpotMaxPriceTooLow|Unsupported/i.test(msg);
               this.reportPlacementAttempt({
                 jobId: approved.id,
                 region: target.region,
                 ...(subnetId ? { subnetId } : {}),
                 amiId,
-                outcome: failover ? 'capacity_failover' : 'fatal',
+                outcome: quotaExceeded ? 'quota_exceeded' : failover ? 'capacity_failover' : 'fatal',
                 detail: msg,
               });
               if (!failover) {
                 throw attemptError;
               }
+              if (quotaExceeded) {
+                // The Spot vCPU quota covers the whole region, so its other subnets would be refused too.
+                quotaRegions.add(target.region);
+                break;
+              }
+              continue;
             }
+            return await this.recordLaunchedOrTerminate(approved.id, launched, { attempt, expiresAt: expiresAtIso, nextWakeAt });
           }
         }
       }
-      throw new Error(`No Spot capacity for ${instanceTypes.join(', ')} in ${attemptErrors.length} placement attempt(s): ${attemptErrors.join(' | ')}`);
+      const quotaNote = [...quotaRegions].join(', ');
+      if (quotaRegions.size > 0 && attemptErrors.every((entry) => /MaxSpotInstanceCountExceeded/i.test(entry))) {
+        throw new Error(`Spot vCPU quota exceeded for ${instanceTypes.join(', ')} in ${quotaNote}: ${attemptErrors.join(' | ')}`);
+      }
+      throw new Error(`No Spot capacity for ${instanceTypes.join(', ')}${quotaNote ? ` (Spot vCPU quota exceeded in ${quotaNote})` : ''} in ${attemptErrors.length} placement attempt(s): ${attemptErrors.join(' | ')}`);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      return await this.options.store.fail(approved.id, `EC2 Spot launch failed: ${msg}`);
+      const latest = await this.options.store.get(approved.id);
+      // Cancelled meanwhile, or launched by another Control Plane during a deployment: keep that state.
+      if (latest.status !== 'queued') return latest;
+      return await this.options.store.fail(
+        approved.id,
+        `EC2 Spot launch failed: ${msg}`,
+        undefined,
+        error instanceof Ec2LaunchOutcomeUnknownError ? expiresAtIso : undefined,
+      );
+    }
+  }
+
+  /** Terminates an instance no job will follow. When that fails, the job names the instance for the operator. */
+  private async terminateUnowned(jobId: string, region: string, instanceId: string): Promise<void> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await this.options.ec2.terminateInstance(region, instanceId, AbortSignal.timeout(5_000));
+        return;
+      } catch (error) {
+        if (attempt < 3) {
+          await new Promise((resolve) => { setTimeout(resolve, 200 * attempt); });
+          continue;
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        const message = `Instance ${instanceId} in ${region} may still be running: it could not be terminated (${detail.slice(0, 300)})`;
+        console.error(JSON.stringify({ event: 'hivemind.compute.unowned_instance', jobId, region, instanceId, message }));
+        await this.options.store.recordDiagnostic(jobId, message).catch(() => undefined);
+        throw new DomainError(message, 502);
+      }
+    }
+  }
+
+  /** An instance the job cannot own (for example, the job was cancelled during the launch) must not keep running. */
+  private async recordLaunchedOrTerminate(
+    jobId: string,
+    launched: LaunchedSpotInstance,
+    details: { attempt: number; expiresAt: string; nextWakeAt: string },
+  ): Promise<ComputeJob> {
+    const { region, availabilityZone, instanceId, instanceType, amiId } = launched;
+    try {
+      return await this.options.store.recordInstanceLaunched(jobId, {
+        region,
+        availabilityZone,
+        instanceId,
+        instanceType,
+        amiId,
+        ...details,
+      });
+    } catch (recordError) {
+      // The record may have been saved although its answer was lost.
+      const latest = await this.options.store.get(jobId).catch(() => null);
+      if (latest?.instance?.instanceId === instanceId) return latest;
+      const reason = recordError instanceof Error ? recordError.message : String(recordError);
+      await this.terminateUnowned(jobId, region, instanceId);
+      throw new Error(`instance ${instanceId} in ${region} was started but not recorded, so it was terminated: ${reason}`);
     }
   }
 
@@ -1250,6 +1318,10 @@ export class ComputeOrchestrator {
       await this.options.ec2.terminateInstance(current.instance.region, current.instance.instanceId, signal);
     }
     let cancelled = await this.options.store.cancel(jobId, reason);
+    if (cancelled.instance && cancelled.instance.instanceId !== current.instance?.instanceId) {
+      // The launch was recorded after `current` was read.
+      await this.terminateUnowned(jobId, cancelled.instance.region, cancelled.instance.instanceId);
+    }
     if (cancelled.instance && cancelled.cost.settledMicros === null) {
       const settlement = calculateActualCostMicros(cancelled, this.now());
       cancelled = await this.options.store.settleCost(jobId, {
@@ -1353,11 +1425,11 @@ export class ComputeOrchestrator {
 
   async dispatchReleaseVerifier(jobId: string, signal?: AbortSignal): Promise<ComputeJob> {
     if (!this.options.verifierLauncher) {
-      throw new Error('Independent release verifier is not configured');
+      throw new DomainError('Independent release verifier is not configured', 503);
     }
     const job = await this.options.store.get(jobId);
     if (job.status !== 'evaluating' || !job.receipt) {
-      throw new Error(`Cannot dispatch a release verifier without a verified artifact receipt (state: ${job.status})`);
+      throw new DomainError(`Cannot dispatch a release verifier without a verified artifact receipt (state: ${job.status})`, 409);
     }
     const spec = {
       jobId: job.id,

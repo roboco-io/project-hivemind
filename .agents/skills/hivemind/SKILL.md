@@ -78,11 +78,20 @@ Control Plane은 Fargate Spot에서 상시 운영하므로 평소에는 켜고 �
 EC2 스팟 인스턴스에서 CPU·GPU 계산, 학습, 데이터 구축, 평가를 실행하고, 사람이 승인하면 산출물을 공개한다. Model Factory(모델 학습·공개 프로젝트)의 작업도 이 도구를 쓴다. 특정 프로젝트의 작업이면 `hivemind_project_list`로 확인한 `projectId`를 전달한다.
 
 1. `hivemind_compute_ledger`로 남은 중앙 예산을 확인한다.
-2. `hivemind_compute_create`로 초안을 등록한다. 리전, 인스턴스 유형, AMI, 최대 수명, 시간당 상한가, 총비용 상한, 산출물 경로, 공개 정책을 전달한다. 값을 추측하지 않는다. 등록 응답의 `placementPlan`은 스팟 배치 점수 추세로 정한 리전·AZ 시도 순서다. 승인을 요청할 때 첫 리전·AZ와 `placementPlan.status`를 사용자에게 함께 보여 준다. `status`가 `ranked`가 아니면 그 이유(`note`)도 알린다.
-3. 사용자가 실행을 지시했으면 `hivemind_compute_approve`를 호출한다. 예산이 부족하면 서버가 거절한다.
+2. `hivemind_compute_create`로 초안을 등록한다. 리전, 인스턴스 유형, AMI, 최대 수명, 시간당 상한가, 총비용 상한, 산출물 경로, 공개 정책을 전달한다. 값을 추측하지 않는다. 등록 응답의 `placementPlan`은 스팟 배치 점수 추세로 정한 리전·AZ 시도 순서다. 재시도하거나 여러 건을 연속으로 등록할 때는 `idempotencyKey`를 준다. 같은 프로젝트에서 같은 키의 작업이 끝나지 않았으면 새로 만들지 않고 그 작업을 돌려준다. 승인을 요청할 때 첫 리전·AZ와 `placementPlan.status`를 사용자에게 함께 보여 준다. `status`가 `ranked`가 아니면 그 이유(`note`)도 알린다.
+3. 사용자가 실행을 지시했으면 `hivemind_compute_approve`를 호출한다. 예산이 부족하면 서버가 거절한다. 이미 승인된 작업에 다시 호출하면 인스턴스를 더 켜지 않고 현재 상태를 돌려준다. 오류를 받으면 아래 "오류의 종류"를 따른다.
 4. `hivemind_compute_get`으로 인스턴스 상태, 만료 시각, 비용 예약·정산, S3 영수증을 조회한다. 실패했으면 `hivemind_compute_diagnostics`로 로그 요약과 최초 오류를 확인한다.
 5. 작업이 `evaluating`이 되면, 사용자가 지시했을 때 `hivemind_compute_dispatch_verifier`로 독립 검증기를 기동한다. 검증기는 산출물과 고정 입력의 해시를 확인하고 승인된 `releaseCheckCommand`를 실행한 뒤 결과를 직접 보고한다. 검사가 통과하면 작업이 `awaiting_release_approval`이 되고, 실패하면 `failed`가 된다.
 6. 사용자가 공개를 지시했으면 `hivemind_compute_approve_release`를 호출한다.
+
+**오류의 종류.** 컴퓨팅, 전달, 협업 도구의 오류 응답은 `outcome`으로 구분한다.
+
+| `outcome` | 의미 | 할 일 |
+|---|---|---|
+| `rejected` | 서버가 거절했다. 실행된 것은 없다 | 문구에 있는 사유를 사용자에게 알린다 |
+| `not_sent` | 연결하지 못해 요청이 나가지 않았다 | `hivemind_status`로 연결을 확인한다 |
+| `unknown` | 요청은 보냈지만 결과를 받지 못했다. 이미 실행되었을 수 있다 | 새로 등록하지 않는다. 조회 도구로 작업 상태를 먼저 확인한다 |
+| `failed` | 조회가 끝나지 않았다 | 다시 조회한다 |
 
 비용 값의 의미를 구분해 보고한다. `reservedMicros`는 예약 상한이다. `settledMicros`는 실행 시간에 시간당 상한가를 곱한 추정치이며 실제 청구액이 아니다. `null`은 미정산이다. 배포 전 검사 결과의 `attestationSource`가 `operator_self_reported`이면 HIVEMIND가 독립적으로 검증한 값이 아니라고 함께 알린다.
 
