@@ -1,15 +1,21 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { NOT_SENT, mayResend } from './control-plane-call.js';
 
 /**
  * Starts and stops the dormant AWS Control Plane from the local MCP server.
  *
  * The Control Plane service normally has desiredCount 0, and its API is reachable only through an SSM
- * port-forwarding tunnel. Starting it means: raise the ECS service to 1, wait for the task, open the tunnel
- * on the local port of HIVEMIND_API_URL. Stopping it means: close the tunnel and lower the service to 0.
+ * port-forwarding tunnel. Starting it means: raise the ECS service to 1, wait for the task, open the tunnel.
+ * Stopping it means: close the tunnel and lower the service to 0.
+ *
+ * Several MCP servers run on one computer, and each closes its tunnel when it exits. In the always-on mode
+ * every server therefore opens its tunnel on a free port of its own. The port of HIVEMIND_API_URL is used
+ * only while something already answers there. The on-demand mode opens the tunnel on that port.
  *
  * Starting is always an explicit tool call, because it starts a billed resource. Stopping is refused while
  * work is in progress, because a running worker reports its result to the Control Plane. When this server
@@ -32,8 +38,10 @@ export interface ControlPlanePowerConfig {
 export interface PowerSystem {
   /** Runs the AWS CLI with the configured profile and region, JSON output. Rejects on a non-zero exit. */
   aws(args: string[]): Promise<string>;
-  /** Opens the port-forwarding tunnel. `close` must stop every process of the tunnel. */
-  openTunnel(target: string, localPort: number): { close(): void };
+  /** Opens the port-forwarding tunnel. `close` must stop every process of the tunnel. `onExit` runs when it ends on its own. */
+  openTunnel(target: string, localPort: number, onExit: () => void): { close(): void };
+  /** A local port that nothing listens on. */
+  freePort(): Promise<number>;
   sleep(ms: number): Promise<void>;
   now(): number;
 }
@@ -48,6 +56,8 @@ export interface ControlPlanePowerOptions {
   startTimeoutMs?: number;
   tunnelTimeoutMs?: number;
   pollMs?: number;
+  /** Longest wait of a check whether the Control Plane answers. */
+  probeTimeoutMs?: number;
   /**
    * Agent profile: open or reopen the tunnel to a running task and nothing else. The service's desired
    * count is never changed, whatever the configuration or the call.
@@ -82,6 +92,10 @@ export interface StopResult {
 
 const NAME = /^[A-Za-z0-9._-]{1,128}$/;
 export const DEFAULT_IDLE_MINUTES = 15;
+/** How long a tunnel may take to end its AWS session before it is forced to end. */
+const CLOSE_GRACE_MS = 3_000;
+const STILL_STARTING: StartResult = { state: 'starting', started: false, reason: '기동 중입니다. 보통 1-2분 걸립니다. 잠시 뒤 hivemind_control_plane_start 를 다시 호출하면 결과를 받습니다.' };
+const CLOSED = 'MCP 서버가 종료되어 터널을 열지 않았습니다.';
 const NOT_CONFIGURED =
   'Control Plane 기동 설정이 없습니다. `npm run bootstrap`이 ~/.hivemind/aws-control-plane.json 을 만듭니다. 이 파일이 없으면 서비스와 터널을 직접 켜야 합니다.';
 
@@ -112,6 +126,44 @@ export function loadControlPlanePowerConfig(path: string): ControlPlanePowerConf
   }
 }
 
+/**
+ * Ends a tunnel with SIGINT. session-manager-plugin then also ends its session on the AWS side. After SIGTERM
+ * the session stays open inside the Control Plane container, and enough of them use up its memory.
+ * SIGTERM follows only when the processes are still there after `graceMs`.
+ */
+export function tunnelProcess(child: ChildProcess, onExit: () => void, graceMs = CLOSE_GRACE_MS): { close(): void } {
+  let ended = false;
+  let force: NodeJS.Timeout | undefined;
+  const signalGroup = (signal: NodeJS.Signals) => {
+    if (child.pid === undefined) return;
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      // already gone
+    }
+  };
+  const interrupt = () => signalGroup('SIGINT');
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(force);
+    process.removeListener('exit', interrupt);
+    // `aws` can end before the plugin that holds the port.
+    interrupt();
+    onExit();
+  };
+  process.once('exit', interrupt);
+  child.on('error', finish);
+  child.on('exit', finish);
+  return {
+    close: () => {
+      if (ended || force) return;
+      interrupt();
+      force = setTimeout(() => signalGroup('SIGTERM'), graceMs);
+    },
+  };
+}
+
 export function createRealPowerSystem(config: ControlPlanePowerConfig): PowerSystem {
   const base = [...(config.profile ? ['--profile', config.profile] : []), '--region', config.region];
   return {
@@ -123,28 +175,37 @@ export function createRealPowerSystem(config: ControlPlanePowerConfig): PowerSys
           else resolve(stdout);
         });
       }),
-    openTunnel: (target, localPort) => {
+    openTunnel: (target, localPort, onExit) => {
       // Own process group: `aws` starts session-manager-plugin, which is the process that holds the port.
       const child = spawn(
         'aws',
         [...base, 'ssm', 'start-session', '--target', target, '--document-name', 'AWS-StartPortForwardingSession', '--parameters', JSON.stringify({ portNumber: ['4310'], localPortNumber: [String(localPort)] })],
         { stdio: 'ignore', detached: true },
       );
-      child.on('error', () => undefined);
-      const close = () => {
-        if (child.pid === undefined) return;
-        try {
-          process.kill(-child.pid, 'SIGTERM');
-        } catch {
-          // already gone
-        }
-      };
-      process.once('exit', close);
-      return { close: () => { process.removeListener('exit', close); close(); } };
+      return tunnelProcess(child, onExit);
     },
+    freePort: () =>
+      new Promise((resolve, reject) => {
+        const probe = createServer();
+        probe.once('error', reject);
+        probe.listen(0, '127.0.0.1', () => {
+          const { port } = probe.address() as { port: number };
+          probe.close(() => resolve(port));
+        });
+      }),
     sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms).unref(); }),
     now: () => Date.now(),
   };
+}
+
+/** The result of `work`, or null when the signal aborts first or the work fails. The work itself goes on. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal | null | undefined): Promise<T | null> {
+  if (signal?.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const stop = () => resolve(null);
+    signal?.addEventListener('abort', stop, { once: true });
+    work.then(resolve, stop).finally(() => signal?.removeEventListener('abort', stop));
+  });
 }
 
 export class ControlPlanePower {
@@ -152,10 +213,15 @@ export class ControlPlanePower {
   private readonly system: PowerSystem | undefined;
   private readonly fetchImpl: typeof fetch;
   private readonly port: number | null;
-  private tunnel: { close(): void } | null = null;
+  private tunnel: { port: number; close(): void } | null = null;
+  private recovering: Promise<void> | null = null;
+  /** Set when the MCP server closes. No tunnel may be opened after that. */
+  private closed = false;
   /** True when this server raised the service or opened the tunnel. Only then does it stop on idle. */
   private owned = false;
   private starting: Promise<StartResult> | null = null;
+  /** True while `starting` is a reconnect, which only opens a tunnel. */
+  private reconnecting = false;
   /** Result of a start whose caller stopped waiting. The next start call receives it once. */
   private unclaimedStart: StartResult | null = null;
   private startWaiters = 0;
@@ -195,7 +261,7 @@ export class ControlPlanePower {
 
   private async api(method: 'GET' | 'POST', path: string, timeoutMs = 10_000): Promise<Record<string, unknown> | null> {
     try {
-      const response = await this.fetchImpl(new URL(path, this.options.apiUrl), {
+      const response = await this.fetchImpl(this.route(new URL(path, this.options.apiUrl)), {
         method,
         redirect: 'error',
         headers: { authorization: `Bearer ${this.options.operatorToken}`, ...(method === 'POST' ? { 'content-type': 'application/json' } : {}) },
@@ -211,7 +277,65 @@ export class ControlPlanePower {
   }
 
   async reachable(): Promise<boolean> {
-    return (await this.api('GET', '/api/compute/ledger', 4_000)) !== null;
+    return (await this.api('GET', '/api/compute/ledger', this.options.probeTimeoutMs ?? 4_000)) !== null;
+  }
+
+  /** The same address on the port of this server's own tunnel, when it has one. */
+  private route(input: string | URL): URL {
+    const url = new URL(input);
+    if (this.tunnel) url.port = String(this.tunnel.port);
+    return url;
+  }
+
+  /**
+   * `fetch` for the tools. In the always-on mode it opens or reopens the tunnel when a connection fails and
+   * sends the request once more, unless it is a change that may already have been carried out.
+   */
+  readonly callFetch: typeof fetch = async (input, init) => {
+    this.markActivity();
+    const signal = init?.signal;
+    const send = () => this.fetchImpl(this.route(input instanceof Request ? input.url : input), init);
+    if (this.recovering) {
+      await untilAborted(this.recovering, signal);
+      if (signal?.aborted) throw new TypeError('fetch failed', { cause: { code: NOT_SENT } });
+    }
+    try {
+      return await send();
+    } catch (error) {
+      if (!this.configured || !this.alwaysOn) throw error;
+      if (signal?.aborted) {
+        if ((signal.reason as { name?: unknown } | undefined)?.name === 'TimeoutError') this.recoverIfSilent();
+        throw error;
+      }
+      if (!mayResend(init, error)) throw error;
+      const reopened = await untilAborted(this.reconnect(60_000), signal);
+      if (reopened?.state !== 'running') throw error;
+      return send();
+    }
+  };
+
+  /** True when anything answers over HTTP. A slow or failing Control Plane still has a working tunnel. */
+  private async answers(): Promise<boolean> {
+    try {
+      const response = await this.fetchImpl(this.route(new URL('/health', this.options.apiUrl)), { redirect: 'manual', signal: AbortSignal.timeout(this.options.probeTimeoutMs ?? 4_000) });
+      await response.body?.cancel();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * A tunnel can keep its port open and stop answering. Then no connection fails, so a timeout starts this
+   * check. Two silent checks are needed, because closing the tunnel cuts off the other requests on it.
+   */
+  private recoverIfSilent(): void {
+    if (this.recovering || this.starting) return;
+    this.recovering = (async () => {
+      if ((await this.answers()) || (await this.answers()) || this.closed) return;
+      this.closeTunnel();
+      await this.reconnect(60_000, true);
+    })().catch(() => undefined).finally(() => { this.recovering = null; });
   }
 
   private async desiredCount(): Promise<number | null> {
@@ -262,6 +386,18 @@ export class ControlPlanePower {
    * `waitMs` bounds how long this call waits; the start itself continues after the call returns.
    */
   async start(waitMs = 50_000): Promise<StartResult> {
+    let left = waitMs;
+    if (this.reconnecting && this.starting) {
+      // A reconnect never raises the service, so a start does not settle for the result of one.
+      const began = Date.now();
+      const done = await untilAborted(this.starting, AbortSignal.timeout(waitMs));
+      left = waitMs - (Date.now() - began);
+      if (!done && this.reconnecting) return STILL_STARTING;
+    }
+    return this.join(Math.max(left, 1), { raise: true, newTunnel: false });
+  }
+
+  private async join(waitMs: number, how: { raise: boolean; newTunnel: boolean }): Promise<StartResult> {
     if (!this.configured) return { state: 'not_configured', started: false, reason: NOT_CONFIGURED };
     this.markActivity();
     if (!this.starting) {
@@ -271,11 +407,13 @@ export class ControlPlanePower {
         this.unclaimedStart = null;
         return finished;
       }
-      const run: Promise<StartResult> = this.doStart().then((result) => {
-        if (this.startWaiters === 0) this.unclaimedStart = result;
+      this.reconnecting = !how.raise;
+      const run: Promise<StartResult> = this.doStart(how).then((result) => {
+        if (how.raise && this.startWaiters === 0) this.unclaimedStart = result;
         return result;
       }).finally(() => {
         this.starting = null;
+        this.reconnecting = false;
       });
       this.starting = run;
       run.catch(() => undefined);
@@ -289,16 +427,17 @@ export class ControlPlanePower {
     clearTimeout(timer);
     this.startWaiters -= 1;
     if (outcome === timedOut) {
-      return { state: 'starting', started: false, reason: '기동 중입니다. 보통 1-2분 걸립니다. 잠시 뒤 hivemind_control_plane_start 를 다시 호출하면 결과를 받습니다.' };
+      return STILL_STARTING;
     }
     return outcome as StartResult;
   }
 
-  private async doStart(): Promise<StartResult> {
+  private async doStart(how: { raise: boolean; newTunnel: boolean }): Promise<StartResult> {
     const system = this.system!;
     const startedAt = system.now();
     const pollMs = this.options.pollMs ?? 5_000;
-    if (await this.reachable()) {
+    // A tunnel that still answers is kept even when the API is slow or fails: closing it cuts off other requests.
+    if (!how.newTunnel && ((await this.reachable()) || (this.tunnel !== null && (await this.answers())))) {
       this.armIdleTimer();
       return { state: 'running', started: false, alreadyRunning: true, ...(this.owned ? { idleStopAfterMinutes: this.idleMinutes } : {}) };
     }
@@ -308,6 +447,7 @@ export class ControlPlanePower {
     if (desired === 0 && this.options.tunnelOnly) {
       return { state: 'stopped', started: false, reason: 'Control Plane 서비스가 0이라 터널을 열 수 없습니다. 에이전트 프로필은 서비스를 올리지 않습니다. 운영자에게 알리세요.' };
     }
+    if (desired === 0 && !how.raise) return { state: 'stopped', started: false, reason: 'Control Plane 서비스가 0입니다. 재연결은 서비스를 올리지 않습니다.' };
     if (desired === 0) {
       try {
         await this.setDesiredCount(1);
@@ -320,7 +460,7 @@ export class ControlPlanePower {
     const undo = async (reason: string): Promise<StartResult> => {
       this.closeTunnel();
       // Only what this call raised is lowered again; a service someone else started is left alone.
-      if (raisedByThisCall) {
+      if (raisedByThisCall && !(this.closed && this.alwaysOn)) {
         await this.setDesiredCount(0).catch(() => undefined);
         this.owned = false;
         return { state: 'stopped', started: false, reason: `${reason} 올렸던 서비스는 다시 0으로 내렸습니다.` };
@@ -331,15 +471,37 @@ export class ControlPlanePower {
     const taskDeadline = startedAt + (this.options.startTimeoutMs ?? 300_000);
     let target: string | null = null;
     while (!(target = await this.tunnelTarget())) {
+      if (this.closed) return undo(CLOSED);
       if (system.now() >= taskDeadline) return undo('Control Plane 작업이 제한 시간 안에 실행 상태가 되지 않았습니다.');
       await system.sleep(pollMs);
     }
+    const replaced = this.tunnel !== null;
     this.closeTunnel();
-    this.tunnel = system.openTunnel(target, this.port!);
+    let port = this.port!;
+    // On demand the port is reused: the old plugin may hold it until it has ended its session.
+    if (replaced && !this.alwaysOn) await system.sleep(CLOSE_GRACE_MS + 500);
+    if (this.alwaysOn) {
+      try {
+        port = await system.freePort();
+      } catch {
+        return undo('터널에 쓸 로컬 포트를 찾지 못했습니다.');
+      }
+    }
+    if (this.closed) return undo(CLOSED);
+    let ended = false;
+    const opened = system.openTunnel(target, port, () => {
+      ended = true;
+      // The port is free again and may be taken by another program: nothing is sent there any more.
+      if (this.tunnel === tunnel) this.tunnel = null;
+    });
+    const tunnel = { port, close: () => opened.close() };
+    if (!ended) this.tunnel = tunnel;
     // In the always-on mode nobody owns the service: it is never lowered on idle or on exit.
     this.owned = !this.alwaysOn;
     const tunnelDeadline = system.now() + (this.options.tunnelTimeoutMs ?? 90_000);
     while (!(await this.reachable())) {
+      if (this.closed) return undo(CLOSED);
+      if (ended && this.alwaysOn) return undo('터널 프로세스가 연결 전에 끝났습니다. AWS 권한과 session-manager-plugin 설치를 확인하세요.');
       if (system.now() >= tunnelDeadline) return undo('터널을 열었지만 Control Plane API가 응답하지 않았습니다. session-manager-plugin 설치와 로컬 포트 사용 여부를 확인하세요.');
       await system.sleep(Math.min(pollMs, 2_000));
     }
@@ -393,11 +555,11 @@ export class ControlPlanePower {
    * Always-on mode only: reopens the tunnel to the current task after a Spot replacement or a dropped
    * tunnel. It never raises a service that is at 0; that takes hivemind_control_plane_start.
    */
-  async reconnect(waitMs = 60_000): Promise<StartResult | null> {
-    if (!this.configured || !this.alwaysOn) return null;
-    const desired = await this.desiredCount();
-    if (desired === null || desired < 1) return null;
-    return this.start(waitMs);
+  async reconnect(waitMs = 60_000, newTunnel = false): Promise<StartResult | null> {
+    if (!this.configured || !this.alwaysOn || this.closed) return null;
+    // An unread result of an earlier start says nothing about the tunnel now.
+    if (!this.starting) this.unclaimedStart = null;
+    return this.join(waitMs, { raise: false, newTunnel });
   }
 
   async stop(force = false): Promise<StopResult> {
@@ -408,6 +570,7 @@ export class ControlPlanePower {
     if (this.alwaysOn && !force) {
       return { stopped: false, reason: 'Control Plane은 Fargate Spot에서 상시 운영 중입니다. 그래도 내리려면 force: true 로 호출하세요. 내린 서비스는 hivemind_control_plane_start 로 다시 올립니다.' };
     }
+    if (this.recovering) await this.recovering;
     if (this.starting) await this.starting.catch(() => undefined);
     this.unclaimedStart = null;
     const up = await this.reachable();
@@ -478,6 +641,9 @@ export class ControlPlanePower {
    * started would otherwise stay up with nobody watching it. It is lowered unless work is in progress.
    */
   async shutdown(timeoutMs = 20_000): Promise<'not_owned' | 'stopped' | 'left_running'> {
+    // On demand, the stop below still needs the API, so a start under way is left to finish.
+    this.closed = this.alwaysOn;
+    if (!this.closed && this.starting) await untilAborted(this.starting, AbortSignal.timeout(timeoutMs));
     this.disarmIdleTimer();
     let outcome: 'not_owned' | 'stopped' | 'left_running' = 'not_owned';
     if (this.owned && this.system) {

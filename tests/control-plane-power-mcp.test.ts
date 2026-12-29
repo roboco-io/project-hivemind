@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { ControlPlanePower, loadControlPlanePowerConfig, type ControlPlanePowerConfig, type PowerSystem } from '../apps/mcp-server/src/control-plane-power.js';
+import { ControlPlanePower, loadControlPlanePowerConfig, tunnelProcess, type ControlPlanePowerConfig, type PowerSystem } from '../apps/mcp-server/src/control-plane-power.js';
+import { requestWasNotSent } from '../apps/mcp-server/src/control-plane-call.js';
 import { createHivemindMcpServer, loadMcpSettings } from '../apps/mcp-server/src/server.js';
 
 const TOKEN = 'operator-power-token-0123456789';
@@ -17,6 +19,17 @@ function world(initial: { desired?: number; tasksReadyAfterPolls?: number; realS
     desired: initial.desired ?? 0,
     taskReadyIn: initial.tasksReadyAfterPolls ?? 1,
     tunnelOpen: false,
+    tunnelPort: 0,
+    /** What another process holds on the configured port 4311. `hung` accepts connections and never answers. */
+    shared: 'closed' as 'closed' | 'open' | 'hung',
+    /** The tunnel of this server accepts connections and never answers. */
+    tunnelHung: false,
+    freePorts: 0,
+    resets: [] as string[],
+    endTunnel: () => {},
+    ports: [] as string[],
+    onAws: null as null | ((command: string) => void | Promise<void>),
+    posts: 0,
     tunnelsOpened: 0,
     tunnelsClosed: 0,
     apiAnswers: true,
@@ -34,6 +47,7 @@ function world(initial: { desired?: number; tasksReadyAfterPolls?: number; realS
   const system: PowerSystem = {
     async aws(args) {
       w.awsCalls.push(args.slice(0, 2).join(' ') + (args.includes('--desired-count') ? ` ${args[args.indexOf('--desired-count') + 1]}` : ''));
+      await w.onAws?.(args[1]!);
       if (w.awsFails) throw new Error('aws_cli_failed');
       if (args[1] === 'describe-services') return JSON.stringify({ services: [{ desiredCount: w.desired }] });
       if (args[1] === 'update-service') {
@@ -48,20 +62,37 @@ function world(initial: { desired?: number; tasksReadyAfterPolls?: number; realS
       if (args[1] === 'describe-tasks') return JSON.stringify({ tasks: [{ lastStatus: 'RUNNING', containers: [{ name: 'control-plane', lastStatus: 'RUNNING', runtimeId: 'abc123-999' }] }] });
       throw new Error(`unexpected aws ${args.join(' ')}`);
     },
-    openTunnel(target, localPort) {
+    openTunnel(target, localPort, onExit) {
+      w.endTunnel = () => { w.tunnelOpen = false; onExit(); };
       assert.equal(target, 'ecs:hm-cluster_abc123_abc123-999');
-      assert.equal(localPort, 4311);
+      w.tunnelPort = localPort;
+      w.tunnelHung = false;
       w.tunnelOpen = true;
       w.tunnelsOpened += 1;
       return { close: () => { if (w.tunnelOpen) w.tunnelsClosed += 1; w.tunnelOpen = false; } };
     },
+    async freePort() { w.freePorts += 1; return 50_000 + w.freePorts; },
     async sleep(ms) { w.now += ms; if (initial.realSleepMs) await new Promise((r) => setTimeout(r, initial.realSleepMs)); },
     now: () => w.now,
   };
   const fetchImpl: typeof fetch = async (input, init) => {
     w.apiCalls += 1;
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
-    if (!(taskRunning() && w.tunnelOpen && w.apiAnswers)) throw new TypeError('fetch failed');
+    w.ports.push(url.port);
+    const own = w.tunnelOpen && Number(url.port) === w.tunnelPort;
+    const shared = url.port === '4311' ? w.shared : 'closed';
+    if ((own && w.tunnelHung) || (!own && shared === 'hung')) {
+      await new Promise((_, reject) => { init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true }); });
+    }
+    if (!(taskRunning() && (own || shared === 'open') && w.apiAnswers)) throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+    if (init?.method === 'POST') w.posts += 1;
+    if (w.resets.includes(url.pathname)) {
+      // The process that owned the shared tunnel exits while this request is under way.
+      w.resets = [];
+      w.shared = 'closed';
+      throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+    }
+    if (url.pathname === '/health') return new Response('{"status":"ok"}', { status: 200 });
     assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${TOKEN}`);
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     const path = url.pathname;
@@ -221,7 +252,7 @@ test('idle stop: only after the idle period, only when this server started it, a
   // A Control Plane this server did not start is never stopped on idle.
   const other = world({ desired: 1 });
   other.w.taskReadyIn = 0;
-  other.w.tunnelOpen = true; // someone else's tunnel on the same port
+  other.w.shared = 'open'; // someone else's tunnel on the same port
   const q = other.power();
   const joined = await q.start();
   assert.equal(joined.alreadyRunning, true);
@@ -485,4 +516,251 @@ test('agent profile settings pick up the Control Plane settings file', () => {
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+async function alwaysOnClient(t: { after(fn: () => Promise<void>): void }, env: ReturnType<typeof world>) {
+  const server = createHivemindMcpServer({ apiUrl: 'http://127.0.0.1:4311', operatorToken: TOKEN, controlPlanePower: { ...CONFIG, mode: 'always-on' }, powerSystem: env.system, fetchImpl: env.fetchImpl });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const client = new Client({ name: 'own-tunnel', version: '0.1.0' });
+  await client.connect(clientTransport);
+  t.after(async () => { await client.close(); await server.close(); });
+  return async (name: string, args: Record<string, unknown> = {}) => (await client.callTool({ name, arguments: args })) as { isError?: boolean; content: { text: string }[] };
+}
+
+test('always-on mode: each server opens its tunnel on its own port; on-demand keeps the configured port', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  await env.power({ ...CONFIG, mode: 'always-on' }).start();
+  assert.equal(env.w.tunnelPort, 50_001);
+
+  const onDemand = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  await onDemand.power().start();
+  assert.equal(onDemand.w.tunnelPort, 4311);
+});
+
+test('always-on mode: a read survives the exit of the process whose shared tunnel it used', async (t) => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  env.w.shared = 'open';
+  const call = await alwaysOnClient(t, env);
+  assert.ok(!(await call('hivemind_compute_list')).isError);
+  assert.equal(env.w.tunnelsOpened, 0, 'an answering port is used as it is');
+
+  env.w.resets = ['/api/compute/jobs'];
+  assert.ok(!(await call('hivemind_compute_list')).isError);
+  assert.equal(env.w.tunnelsOpened, 1);
+  // Another process opens and closes the shared port again: this server no longer depends on it.
+  env.w.shared = 'open';
+  env.w.shared = 'closed';
+  assert.ok(!(await call('hivemind_compute_list')).isError);
+  assert.equal(env.w.tunnelsOpened, 1);
+});
+
+test('always-on mode: a change cut off by a closing shared tunnel is not sent again', async (t) => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  env.w.shared = 'open';
+  const call = await alwaysOnClient(t, env);
+  const path = '/api/compute/jobs/cmp-00000000-0000-4000-8000-000000000001/cancel';
+  env.w.resets = [path];
+  const result = await call('hivemind_compute_cancel', { jobId: 'cmp-00000000-0000-4000-8000-000000000001', reason: 'test' });
+  assert.ok(result.isError);
+  assert.match(result.content[0]!.text, /결과를 알 수 없습니다/);
+  assert.equal(env.w.posts, 1);
+});
+
+for (const hung of ['own', 'shared'] as const) {
+  test(`always-on mode: after a timeout on the ${hung} tunnel that no longer answers, a new tunnel is opened`, async () => {
+    const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+    const p = new ControlPlanePower({ apiUrl: 'http://127.0.0.1:4311/', operatorToken: TOKEN, config: { ...CONFIG, mode: 'always-on' }, system: env.system, fetchImpl: env.fetchImpl, pollMs: 1_000, probeTimeoutMs: 20 });
+    if (hung === 'own') { await p.start(); env.w.tunnelHung = true; } else env.w.shared = 'hung';
+    const before = env.w.tunnelsOpened;
+    const get = (ms: number) => p.callFetch('http://127.0.0.1:4311/api/compute/jobs', { headers: { authorization: `Bearer ${TOKEN}` }, signal: AbortSignal.timeout(ms) });
+    await assert.rejects(get(20), { name: 'TimeoutError' });
+    assert.ok((await get(2_000)).ok);
+    assert.equal(env.w.tunnelsOpened, before + 1);
+    assert.equal(env.w.tunnelsClosed, hung === 'own' ? 1 : 0);
+  });
+}
+
+test('always-on mode: a slow request does not close a tunnel that still answers', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  let slow = false;
+  const p = new ControlPlanePower({
+    apiUrl: 'http://127.0.0.1:4311/', operatorToken: TOKEN, config: { ...CONFIG, mode: 'always-on' }, system: env.system, pollMs: 1_000,
+    fetchImpl: async (input, init) => {
+      if (slow && String(input).endsWith('/api/compute/jobs')) await new Promise((_, reject) => { init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true }); });
+      return env.fetchImpl(input, init);
+    },
+  });
+  await p.start();
+  slow = true;
+  const get = () => p.callFetch('http://127.0.0.1:4311/api/compute/jobs', { headers: { authorization: `Bearer ${TOKEN}` }, signal: AbortSignal.timeout(20) });
+  await assert.rejects(get());
+  await assert.rejects(get());
+  assert.equal(env.w.tunnelsOpened, 1);
+  assert.equal(env.w.tunnelsClosed, 0);
+});
+
+const alwaysOn = (env: ReturnType<typeof world>, extra: { fetchImpl?: typeof fetch } = {}) =>
+  new ControlPlanePower({ apiUrl: 'http://127.0.0.1:4311/', operatorToken: TOKEN, config: { ...CONFIG, mode: 'always-on' }, system: env.system, fetchImpl: extra.fetchImpl ?? env.fetchImpl, pollMs: 1_000, probeTimeoutMs: 20 });
+const authorized = (init: RequestInit = {}): RequestInit => ({ headers: { authorization: `Bearer ${TOKEN}` }, ...init });
+const JOBS = 'http://127.0.0.1:4311/api/compute/jobs';
+
+test('always-on mode: no tunnel is opened after the server closed, even when a reconnect was under way', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  const p = alwaysOn(env);
+  env.w.onAws = async (command) => { if (command === 'describe-tasks') await p.shutdown(); };
+  await assert.rejects(p.callFetch(JOBS, authorized()));
+  assert.equal(env.w.tunnelsOpened, 0);
+});
+
+test('always-on mode: a reconnect never raises a service that was lowered while it was under way', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  const p = alwaysOn(env);
+  env.w.onAws = (command) => { if (command === 'describe-services') env.w.desired = 0; };
+  await assert.rejects(p.callFetch(JOBS, authorized()));
+  assert.equal(env.w.desired, 0);
+  assert.ok(!env.w.awsCalls.some((c) => c.startsWith('ecs update-service')));
+});
+
+test('always-on mode: after the tunnel process ends, nothing is sent to its old port', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  const p = alwaysOn(env);
+  await p.start();
+  const old = String(env.w.tunnelPort);
+  env.w.endTunnel();
+  env.w.ports = [];
+  assert.ok((await p.callFetch(JOBS, authorized())).ok);
+  assert.ok(!env.w.ports.includes(old), env.w.ports.join());
+  assert.equal(env.w.tunnelsOpened, 2);
+});
+
+test('always-on mode: an error answer or one lost check does not count as a silent tunnel', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  let checks = 0;
+  const silent = (init?: RequestInit) => new Promise<never>((_, reject) => { init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true }); });
+  let slow = false;
+  const p = alwaysOn(env, { fetchImpl: async (input, init) => {
+    if (!slow) return env.fetchImpl(input, init);
+    if (!String(input).endsWith('/health')) return silent(init);
+    checks += 1;
+    return checks === 1 ? silent(init) : new Response('busy', { status: 503 });
+  } });
+  await p.start();
+  slow = true;
+  await assert.rejects(p.callFetch(JOBS, authorized({ signal: AbortSignal.timeout(20) })));
+  await assert.rejects(p.callFetch(JOBS, authorized({ signal: AbortSignal.timeout(100) })));
+  assert.ok(checks >= 2);
+  assert.equal(env.w.tunnelsClosed, 0);
+});
+
+test('always-on mode: a change that ran out of time while the tunnel was replaced is reported as not sent', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  const p = alwaysOn(env);
+  await p.start();
+  env.w.tunnelHung = true;
+  await assert.rejects(p.callFetch(JOBS, authorized({ signal: AbortSignal.timeout(10) })));
+  const error = await p.callFetch(JOBS, authorized({ method: 'POST', body: '{}', signal: AbortSignal.timeout(5) })).then(() => null, (e: unknown) => e);
+  assert.ok(requestWasNotSent(error));
+  assert.equal(env.w.posts, 0);
+});
+
+test('always-on mode: a reconnect ignores the unread result of an earlier start', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 5, realSleepMs: 5 });
+  const p = alwaysOn(env);
+  assert.equal((await p.start(1)).state, 'starting');
+  for (let i = 0; i < 200 && (await p.state()) !== 'running'; i += 1) await new Promise((r) => setTimeout(r, 5));
+  env.w.endTunnel();
+  assert.ok((await p.callFetch(JOBS, authorized())).ok);
+  assert.equal(env.w.tunnelsOpened, 2);
+});
+
+for (const [profile, tool] of [['delivery', 'hivemind_delivery_list'], ['compute', 'hivemind_compute_list'], ['collab', 'hivemind_collab_list']] as const) {
+  test(`${profile} profile: the server opens its own tunnel and never changes the desired count`, async (t) => {
+    const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+    const server = createHivemindMcpServer({ apiUrl: 'http://127.0.0.1:4311', operatorToken: TOKEN, profile, controlPlanePower: CONFIG, powerSystem: env.system, fetchImpl: env.fetchImpl });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    const client = new Client({ name: profile, version: '0.1.0' });
+    await client.connect(clientTransport);
+    t.after(() => client.close());
+    assert.ok(!(await client.callTool({ name: tool, arguments: {} })).isError);
+    assert.equal(env.w.tunnelsOpened, 1);
+    await server.close();
+    assert.equal(env.w.tunnelsClosed, 1);
+    assert.ok(!env.w.awsCalls.some((c) => c.startsWith('ecs update-service')));
+  });
+}
+
+for (const [name, script, expected] of [
+  ['ends with SIGINT, so the plugin closes its AWS session', "process.on('SIGINT', () => process.exit(7))", { code: 7, signal: null }],
+  ['is forced to end when it ignores SIGINT', "process.on('SIGINT', () => {})", { code: null, signal: 'SIGTERM' }],
+] as const) {
+  test(`a closed tunnel process ${name}`, async () => {
+    const listeners = process.listenerCount('exit');
+    const child = spawn(process.execPath, ['-e', `${script}; setInterval(() => {}, 1000); console.log('up')`], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const exited = new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
+    let exits = 0;
+    const tunnel = tunnelProcess(child, () => { exits += 1; }, 200);
+    await new Promise((resolve) => { child.stdout!.once('data', resolve); });
+    tunnel.close();
+    tunnel.close();
+    assert.deepEqual(await exited, expected);
+    assert.equal(exits, 1);
+    assert.equal(process.listenerCount('exit'), listeners, 'no exit listener is left behind');
+  });
+}
+
+test('always-on mode: a start during a reconnect keeps its own time limit, then raises a lowered service', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  const p = alwaysOn(env);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  env.w.onAws = async (command) => { if (command === 'describe-services' && env.w.desired === 1) { await held; env.w.desired = 0; } };
+  const reconnect = p.reconnect();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal((await p.start(20)).state, 'starting');
+  release();
+  assert.equal((await reconnect)?.state, 'stopped');
+  assert.equal((await p.start()).state, 'running');
+  assert.equal(env.w.desired, 1);
+});
+
+test('always-on mode: closing during a start leaves the raised service up', async () => {
+  const env = world({ desired: 0, tasksReadyAfterPolls: 1 });
+  const p = alwaysOn(env);
+  env.w.onAws = async (command) => { if (command === 'describe-tasks') await p.shutdown(); };
+  await p.start();
+  assert.equal(env.w.tunnelsOpened, 0);
+  assert.equal(env.w.desired, 1);
+});
+
+test('always-on mode: a start keeps a tunnel that answers while the API itself is slow', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  let failing = false;
+  const p = alwaysOn(env, { fetchImpl: async (input, init) => (failing && !String(input).endsWith('/health') ? new Response('{}', { status: 503 }) : env.fetchImpl(input, init)) });
+  await p.start();
+  failing = true;
+  assert.equal((await p.start()).state, 'running');
+  assert.equal(env.w.tunnelsClosed, 0);
+});
+
+test('on-demand mode: closing during the first lookups of a start still lowers the service it raises', async () => {
+  const env = world({ desired: 0, tasksReadyAfterPolls: 1 });
+  const p = env.power();
+  let closing: Promise<string> | undefined;
+  env.w.onAws = (command) => { if (command === 'describe-services') closing ??= p.shutdown(); };
+  await p.start();
+  assert.equal(await closing, 'stopped');
+  assert.equal(env.w.desired, 0);
+  assert.equal(env.w.tunnelOpen, false);
+});
+
+test('on-demand mode: a replaced tunnel gets time to free its port before the next one opens on it', async () => {
+  const env = world({ desired: 1, tasksReadyAfterPolls: 0 });
+  const p = env.power();
+  await p.start();
+  env.w.tunnelOpen = false;
+  const before = env.w.now;
+  assert.equal((await p.start()).state, 'running');
+  assert.ok(env.w.now - before >= 3_000);
 });

@@ -31,6 +31,10 @@ AWS Control Plane은 2026-11-27부터 Fargate Spot에서 작업 1개로 상시 �
 
 **`always-on`(기본값).** `hivemind_control_plane_start`는 지금 실행 중인 작업으로 터널을 연다. 서비스가 0이면 1로 올린다. 운영자 도구 호출이 연결 실패로 끝나면, 서비스가 1 이상일 때만 터널을 다시 열고 그 호출을 한 번 다시 시도한다. 이미 전송되었을 수 있는 변경 요청은 다시 보내지 않는다. Spot 회수로 작업이 바뀌면 터널이 끊기기 때문이다. 서비스가 0일 때 이 재시도는 서비스를 올리지 않는다. MCP 서버는 유휴 시간이 지나도, 서버가 닫혀도 서비스를 내리지 않는다. `hivemind_control_plane_stop`은 `force: true`일 때만 서비스를 0으로 내린다.
 
+이 모드에서 MCP 서버는 `HIVEMIND_API_URL`의 포트에서 이미 응답이 오면 그 연결을 쓴다. 응답이 없으면 빈 로컬 포트를 골라 자기 터널을 연다. 그래서 같은 컴퓨터의 다른 MCP 서버가 종료되어도 이 터널은 닫히지 않는다. 터널이 포트를 연 채로 응답하지 않을 때도 있다. 요청이 시간 초과되면 MCP 서버는 Control Plane이 응답하는지 확인하고, 응답이 없으면 터널을 새로 연다. MCP 서버는 `HIVEMIND_API_URL`의 포트를 열지 않는다. 이 포트로 직접 접속하는 스크립트나 브라우저가 있으면 `scripts/aws-ssm-tunnel.ts`로 터널을 따로 연다.
+
+터널을 닫을 때는 `aws ssm start-session` 프로세스 그룹에 `SIGINT`를 보낸다. 그래야 AWS 쪽 SSM 세션도 닫힌다. `SIGTERM`이나 `SIGKILL`로 끝내면 세션이 Control Plane 컨테이너 안에 남는다. 2026-12-29에 이런 세션이 75개 넘게 쌓인 뒤 컨테이너가 멈춰 작업이 교체되었다.
+
 **`on-demand`.** 2026-11-27 이전의 동작이다. `hivemind_control_plane_start`는 서비스를 1로 올리고, `control-plane` 컨테이너가 실행 상태가 될 때까지 기다린 뒤 터널을 연다. 기동은 과금을 일으키므로 다른 도구가 대신 일으키지 않는다. 기동이 호출 대기 시간(50초)보다 오래 걸리면 `state: starting`을 돌려주고 기동은 계속된다. 기동이 실패하면 이 호출이 올린 서비스만 다시 0으로 내린다. `hivemind_control_plane_stop`은 정리 경로(`POST /api/delivery/reconcile`, 활성 협업 세션의 `reconcile`)를 호출한 뒤 `running` 전달 작업, `training_running` 학습 작업, `running` 협업 하위 작업을 센다. 하나라도 있거나 셀 수 없으면 내리지 않는다. `force: true`는 이 확인을 건너뛴다. 이 서버가 켠 Control Plane은 운영자 도구 호출이 `idleMinutes`(기본 15분) 동안 없으면 같은 확인을 거쳐 내려가고, MCP 서버가 닫힐 때도 내려간다.
 
 설정은 비밀이 아닌 파일 하나다. `npm run bootstrap`이 `~/.hivemind/aws-control-plane.json`을 쓴다. 경로는 `HIVEMIND_CONTROL_PLANE_CONFIG_FILE`로 바꿀 수 있다.
@@ -125,7 +129,7 @@ AWS 단일 실행 경로의 일상 SW 개발에서는 `HIVEMIND_MCP_PROFILE=deli
 
 ### AWS SSM 포트 포워딩 연결 절차 (Codex · Claude Code 공통)
 
-AWS 상시 `ControlPlaneService`는 퍼블릭 인바운드 CIDR이 0개이므로 로컬에서 SSM 터널을 연 뒤 `http://127.0.0.1:4310`으로 연결한다. 기본 프로필에서는 `hivemind_control_plane_start`가 이 절차를 대신한다. 아래는 손으로 여는 방법이다.
+AWS 상시 `ControlPlaneService`는 퍼블릭 인바운드 CIDR이 0개이므로 로컬에서 SSM 터널을 연 뒤 `http://127.0.0.1:4310`으로 연결한다. `~/.hivemind/aws-control-plane.json`이 있으면 `legacy`를 뺀 모든 프로필의 MCP 서버가 실행 중인 서비스로 터널을 스스로 연다. 아래는 이 파일이 없거나, MCP 서버 없이 API에 접속할 때 손으로 여는 방법이다.
 
 ```sh
 # 1. 터미널 A: 암호화 SSM 포트 포워딩 열기 (IAM 인증, $0)
