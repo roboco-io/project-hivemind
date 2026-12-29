@@ -11,7 +11,7 @@ import {registerDeliveryOperatorTools} from './delivery.js';
 import {registerComputeOperatorTools} from './compute.js';
 import {registerProjectOperatorTools} from './projects.js';
 import {registerCollabOperatorTools} from './collab.js';
-import { mayResend, safeErrorResult } from './control-plane-call.js';
+import { safeErrorResult } from './control-plane-call.js';
 import {registerAwsStatusTool} from './aws-status.js';
 import { registerAgentCredentialTools } from './agent-access.js';
 import { registerAutonomyTools } from './autonomy.js';
@@ -116,33 +116,26 @@ export function createHivemindMcpServer(options: HivemindMcpOptions): McpServer 
   };
   const numeric = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
   const server = new SafeMcpServer({ name: 'hivemind', version: '0.1.0' }, { maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS, instructions: options.profile === undefined || options.profile === 'default' || options.profile === 'aws' ? 'AWS 단일 경로의 HIVEMIND 관제 도구입니다. 먼저 hivemind_status로 연결을 확인하세요. Control Plane이 휴지 상태이면 사용자가 HIVEMIND 사용을 요청한 경우에 hivemind_control_plane_start로 켭니다. 작업 등록은 초안만 만듭니다. 실행 승인, 학습 승인, 공개 승인, 워커 기동(fan_out), 내장 오케스트레이터 실행, 취소와 사람 판단 기록은 과금·실제 모델 호출·외부 공개를 일으키므로 명시적인 사용자 지시가 있을 때만 호출하세요.' : options.profile === 'collab' ? '병렬 에이전트 협업 세션을 등록하고 하위 작업과 게시판 메시지를 관리합니다. 워커 기동(fan_out)과 내장 오케스트레이터 실행은 과금과 실제 모델 호출을 일으키므로 명시적인 사용자 지시가 있을 때만 호출하세요.' : options.profile === 'delivery' ? 'AWS 단일 경로의 SW 개발 전달 작업을 등록·승인·조회하고, 독립 검증과 해시 일치 근거만으로 Draft PR 판단을 기록합니다.' : 'Cloudflare 작업의 대상 저장소와 고정 커밋을 먼저 확인하세요. 작업 등록은 실행 승인 전 초안만 만듭니다. 실행 승인·결과 수락·반려·중단은 명시적인 사용자 지시에 따라 별도로 호출하세요. 결과 수락은 검토 이력만 기록하며 적용·병합·푸시를 실행하지 않습니다.' });
+  /** For the profiles without the start and stop tools: they keep a tunnel to a running service and never change it. */
+  const tunnelFetch = (): typeof fetch => {
+    if (!options.controlPlanePower) return fetchImpl;
+    const tunnel = new ControlPlanePower({ ...settings, fetchImpl, config: options.controlPlanePower, tunnelOnly: true, ...(options.powerSystem ? { system: options.powerSystem } : {}) });
+    const closeServer = server.close.bind(server);
+    server.close = async () => { await tunnel.shutdown(); await closeServer(); };
+    return tunnel.callFetch;
+  };
   if (options.profile === 'delivery') {
-    registerDeliveryOperatorTools(server, { ...settings, fetchImpl, redact });
+    registerDeliveryOperatorTools(server, { ...settings, fetchImpl: tunnelFetch(), redact });
     return server;
   }
   if (options.profile === 'collab') {
-    registerCollabOperatorTools(server, { ...settings, ...(options.collabLocalAuthFile ? { localAuthFile: options.collabLocalAuthFile } : {}), fetchImpl, redact });
+    registerCollabOperatorTools(server, { ...settings, ...(options.collabLocalAuthFile ? { localAuthFile: options.collabLocalAuthFile } : {}), fetchImpl: tunnelFetch(), redact });
     return server;
   }
   if (options.profile === 'agent' || options.profile === 'project-agent') {
     // Project-scoped agent: self-inspection, compute drafts/launch/wake/verifier/cancel, scoped AWS credentials,
     // and read-only autonomy/delivery within its own project. Release approval and publication remain operator-only.
-    let agentFetch = fetchImpl;
-    if (options.controlPlanePower) {
-      const tunnel = new ControlPlanePower({ ...settings, fetchImpl, config: options.controlPlanePower, tunnelOnly: true, ...(options.powerSystem ? { system: options.powerSystem } : {}) });
-      agentFetch = async (input, init) => {
-        try {
-          return await fetchImpl(input, init);
-        } catch (error) {
-          if (init?.signal?.aborted || !mayResend(init, error)) throw error;
-          const reopened = await tunnel.reconnect(60_000).catch(() => null);
-          if (reopened?.state !== 'running') throw error;
-          return fetchImpl(input, init);
-        }
-      };
-      const closeServer = server.close.bind(server);
-      server.close = async () => { await tunnel.shutdown(); await closeServer(); };
-    }
+    const agentFetch = tunnelFetch();
     registerAwsStatusTool(server, { ...settings, fetchImpl: agentFetch, redact, scope: 'agent' });
     registerProjectOperatorTools(server, { ...settings, fetchImpl: agentFetch, redact, agent: true });
     registerComputeOperatorTools(server, { ...settings, fetchImpl: agentFetch, redact, agent: true });
@@ -152,24 +145,15 @@ export function createHivemindMcpServer(options: HivemindMcpOptions): McpServer 
     return server;
   }
   if (options.profile === 'compute') {
-    registerDeliveryOperatorTools(server, { ...settings, fetchImpl, redact });
-    registerComputeOperatorTools(server, { ...settings, fetchImpl, redact });
+    const computeFetch = tunnelFetch();
+    registerDeliveryOperatorTools(server, { ...settings, fetchImpl: computeFetch, redact });
+    registerComputeOperatorTools(server, { ...settings, fetchImpl: computeFetch, redact });
     return server;
   }
   if (options.profile !== 'legacy') {
     // Default profile: the whole multi-project host AWS single path in one server.
     const power = new ControlPlanePower({ ...settings, fetchImpl, ...(options.controlPlanePower ? { config: options.controlPlanePower } : {}), ...(options.powerSystem ? { system: options.powerSystem } : {}) });
-    const activeFetch: typeof fetch = async (input, init) => {
-      power.markActivity();
-      try {
-        return await fetchImpl(input, init);
-      } catch (error) {
-        if (!power.configured || !power.alwaysOn || init?.signal?.aborted || !mayResend(init, error)) throw error;
-        const reopened = await power.reconnect(60_000).catch(() => null);
-        if (reopened?.state !== 'running') throw error;
-        return fetchImpl(input, init);
-      }
-    };
+    const activeFetch = power.callFetch;
     registerAwsStatusTool(server, { ...settings, fetchImpl: activeFetch, redact, power });
     registerControlPlanePowerTools(server, power);
     registerProjectOperatorTools(server, { ...settings, fetchImpl: activeFetch, redact });

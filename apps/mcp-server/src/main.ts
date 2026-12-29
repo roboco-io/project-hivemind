@@ -7,7 +7,7 @@ try {
   await server.connect(new StdioServerTransport(process.stdin,process.stdout,{ maxBufferSize: 64000 }));
   const close = () => { void server.close().catch(() => { process.stderr.write('HIVEMIND MCP shutdown error.\n'); }); };
   process.stdin.once('end',close);
-  for (const signal of ['SIGINT','SIGTERM'] as const) process.once(signal,close);
+  for (const signal of ['SIGINT','SIGTERM','SIGHUP'] as const) process.once(signal,close);
 } catch {
   process.stderr.write('Unable to start HIVEMIND MCP server.\n');
   process.exitCode = 1;

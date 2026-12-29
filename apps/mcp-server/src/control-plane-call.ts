@@ -25,7 +25,9 @@ export class ControlPlaneCallError extends Error {
  */
 export const LAUNCH_CALL_TIMEOUT_MS = 55_000;
 
-const NOT_SENT_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+/** Cause code of an error raised before a request was handed to the network. */
+export const NOT_SENT = 'HIVEMIND_NOT_SENT';
+const NOT_SENT_CODES = new Set([NOT_SENT, 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 
 /** True only when the connection itself failed, so the server cannot have received the request. */
 export function requestWasNotSent(error: unknown): boolean {

@@ -21,7 +21,7 @@ test('only the shared live helper and the interactive tunnel command start an SS
 test('the shared tunnel helper stops the whole process group, and no script kills a tunnel by a bare child.kill', () => {
   const lib = readFileSync(join(scriptsDir, 'lib', 'aws-live.ts'), 'utf8');
   assert.match(lib, /detached: true/);
-  assert.match(lib, /process\.kill\(-this\.tunnelPid, 'SIGTERM'\)/);
+  assert.match(lib, /process\.kill\(-this\.tunnelPid, 'SIGINT'\)/);
   for (const name of scripts) {
     const text = readFileSync(join(scriptsDir, name), 'utf8');
     assert.doesNotMatch(text, /(tunnel|child)\.kill\('SIGTERM'\)/, `${name} must close tunnels through scripts/lib/aws-live.ts`);

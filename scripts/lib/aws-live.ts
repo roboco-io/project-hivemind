@@ -151,7 +151,8 @@ export class ControlPlane {
   closeTunnel(): void {
     if (this.tunnelPid === undefined) return;
     try {
-      process.kill(-this.tunnelPid, 'SIGTERM');
+      // SIGINT also ends the session on the AWS side; SIGTERM would leave it open in the container.
+      process.kill(-this.tunnelPid, 'SIGINT');
     } catch {
       // process group already gone
     }
