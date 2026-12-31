@@ -27,6 +27,7 @@ export interface AgyCliInvocationOptions {
   sandbox?: boolean;
   conversationId?: string;
   home?: string;
+  extraEnv?: Record<string, string>;
   redactSecrets?: readonly string[];
 }
 
@@ -304,7 +305,11 @@ export async function invokeAgyCli(options: AgyCliInvocationOptions): Promise<Ag
     model: options.model,
     conversationId: options.conversationId,
   });
-  const env = processEnvironment(options.home ?? process.env.HOME ?? homedir(), 'agy');
+  const env: NodeJS.ProcessEnv = {
+    ...processEnvironment(options.home ?? process.env.HOME ?? homedir(), 'agy'),
+    ...(options.extraEnv ?? {}),
+  };
+  assertNoForbiddenAgyBillingEnv(env);
   const redact = (value: string) => redactAgyOutput(value, options.redactSecrets ?? []);
 
   // Fail-fast controller: if agy prints an interactive OOB login prompt or expired-token error on stderr

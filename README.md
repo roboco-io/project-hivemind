@@ -210,6 +210,7 @@ HIVEMIND 저장소에서 갱신할 제공자의 명령을 실행한다.
 
 - `make auth-codex` — 브라우저에서 공유 워커 계정으로 로그인한다.
 - `make auth-claude` — Claude CLI가 발급한 토큰을 터미널의 숨김 입력란에 붙여 넣는다.
+- `make auth-agy` — 헤드리스 Linux 컨테이너에서 `agy login --no-browser`로 OOB 로그인해 통합 OAuth 토큰을 갱신한다.
 
 Python 3, 해당 제공자의 CLI, AWS CLI가 필요하다. 기본 AWS 프로필은 `roboco`, 리전은 `ap-northeast-2`이다. 명령은 Secrets Manager의 `hivemind-runtime/model-subscription-auth`에서 선택한 제공자의 인증을 갱신하고 새 버전을 다시 읽어 확인한다. 변경은 이 비밀값을 사용하는 모든 HIVEMIND 워커에 적용된다.
 
@@ -318,8 +319,8 @@ Claude는 파일 조회·편집만 수행한다. 준비·테스트는 기존 공
 
 ## 실제 Antigravity CLI (`agy`) 실행
 
-워커 호스트에서 직접 로그인한 공식 `agy` CLI(v1.5.25 확인)를 사용하는 로컬·자체 호스팅 워커를 지원한다.
-`GEMINI_API_KEY`, `AGY_ADC_AUTH` 기반 인증과 소비자 OAuth 토큰의 Secrets Manager/Fargate Spot 복사는 지원하지 않으며 코드에서 차단한다.
+공식 `agy` CLI(v1.5.30 확인)를 사용하는 로컬·자체 호스팅 워커 및 AWS Fargate Spot 워커를 지원한다.
+`GEMINI_API_KEY`, `AGY_ADC_AUTH` 등 API 키·ADC·GCP 종량제 환경변수는 지원하지 않으며 코드에서 차단한다.
 
 ```sh
 agy --version
@@ -328,7 +329,7 @@ export HIVEMIND_TEST_COMMAND='["npm","run","check"]'
 HIVEMIND_PROVIDER=agy HIVEMIND_WORKER_ID=worker-agy-1 npm run worker
 ```
 
-AWS Control Plane의 SW 전달 작업(`/api/delivery/*`)을 HTTP/SSM 터널로 pull/claim해 실행하려면 `HIVEMIND_WORKER_MODE=delivery`를 지정한다. AWS 내에서 무인으로 실행하려면 전용 KMS 암호화 EFS와 1회 SSM OOB 로그인(`make aws-agy-login`) 기반 영속 Fargate 워커를 사용한다([ADR-0015](docs/adr/0015-aws-persistent-agy-worker.md)). 자세한 절차와 보안 경계는 [Antigravity CLI 워커 안내](docs/agy-worker.md)를 따른다.
+AWS 단일 경로에서는 기본적으로 `make auth-agy`로 Secrets Manager(`hivemind-runtime/model-subscription-auth`)에 `agy` 통합 OAuth 토큰을 등록해 일회성 Fargate Spot AI 워커로 실행한다(Issue #31 개정, [ADR-0015](docs/adr/0015-aws-persistent-agy-worker.md)). 선택적으로 전용 KMS EFS 영속 워커(`HIVEMIND_AGY_DISPATCH_MODE=persistent`, `make aws-agy-login`) 또는 로컬 자체 호스팅 워커(`HIVEMIND_WORKER_MODE=delivery`, `HIVEMIND_AGY_DISPATCH_MODE=self_hosted`)도 사용할 수 있다. 자세한 절차와 보안 경계는 [Antigravity CLI 워커 안내](docs/agy-worker.md)를 따른다.
 
 ## 실행·보존 경계
 

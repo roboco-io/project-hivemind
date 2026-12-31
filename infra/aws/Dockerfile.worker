@@ -9,12 +9,33 @@ RUN npm run build
 
 FROM node:24-slim
 WORKDIR /app
-# Isolated AI Worker image: Git + ripgrep + Node 24 + official Codex & Claude Code CLIs (Gemini excluded),
+# Isolated AI Worker image: Git + ripgrep + Node 24 + official Codex, Claude Code & Antigravity (agy) CLIs,
 # plus Python 3.12 and the AWS CLI.
 # Never includes operator tokens, GitHub push tokens, or control-plane SQLite files.
 # RTL work simulates generated hardware: Verilator, Icarus Verilog (iverilog/vvp), a C++ toolchain and make.
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates ripgrep curl verilator iverilog g++ make && rm -rf /var/lib/apt/lists/*
+ARG TARGETARCH
+ARG AGY_VERSION="1.5.30-6546581994995712"
+ARG AGY_ARM64_SHA512="9d8cd240217558b6bfd78d1128f61972266e2da8461f1c0a099e211042847863c50bc9873232f3927b123901585faa8513375b614cd4318817452b41562f0e83"
+ARG AGY_AMD64_SHA512="de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868"
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates ripgrep curl tar gzip verilator iverilog g++ make && rm -rf /var/lib/apt/lists/*
 RUN npm install --global @openai/codex@0.171.0 @anthropic-ai/claude-code@2.1.331 && npm cache clean --force
+# Official Linux Antigravity CLI (agy) binary verified by pinned SHA-512 checksum.
+RUN set -eu; \
+  arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+  case "${arch}" in \
+    arm64) agy_url="https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION}/linux-arm/cli_linux_arm64.tar.gz"; agy_sha512="${AGY_ARM64_SHA512}" ;; \
+    amd64) agy_url="https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION}/linux-x64/cli_linux_x64.tar.gz"; agy_sha512="${AGY_AMD64_SHA512}" ;; \
+    *) echo "Unsupported TARGETARCH for agy: ${arch}" >&2; exit 1 ;; \
+  esac; \
+  tmp="$(mktemp -d)"; \
+  curl -fsSL --proto '=https' --tlsv1.2 "${agy_url}" -o "${tmp}/agy.tar.gz"; \
+  printf '%s  %s\n' "${agy_sha512}" "${tmp}/agy.tar.gz" | sha512sum -c -; \
+  tar -xzf "${tmp}/agy.tar.gz" -C "${tmp}"; \
+  bin="$(find "${tmp}" -type f \( -name agy -o -name antigravity \) | head -n 1)"; \
+  test -n "${bin}"; \
+  install -m 0755 "${bin}" /usr/local/bin/agy; \
+  rm -rf "${tmp}"; \
+  /usr/local/bin/agy --version
 # Python 3.12 for Model Factory data and evaluation scripts (issue #20), and the AWS CLI for scoped
 # credentials the Control Plane issues. Debian bookworm ships 3.11, so uv installs a pinned 3.12.
 COPY --from=ghcr.io/astral-sh/uv:0.9.30 /uv /uvx /usr/local/bin/

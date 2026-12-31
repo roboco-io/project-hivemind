@@ -13,6 +13,8 @@ import { pathsInPatch, touchedProtectedPaths, type DeliveryStore } from '../../.
 import { selectOptimalSpotPlacement } from '../../../packages/core/src/multi-region.js';
 import { DomainError } from '../../../packages/core/src/store.js';
 
+export type AgyDispatchMode = 'spot' | 'persistent' | 'self_hosted';
+
 export interface DeliveryOrchestratorOptions {
   /** Best-effort notification (issue #20). */
   notify?: (kind: 'auto_merge_refused' | 'auto_merge_conflict', subject: string, message: string) => Promise<void>;
@@ -36,6 +38,13 @@ export interface DeliveryOrchestratorOptions {
       signal?: AbortSignal,
     ): Promise<{ action: 'started' | 'already_running'; taskArn: string }>;
   };
+  /**
+   * How `agy` SW delivery tasks are dispatched:
+   * - `spot`: ephemeral Fargate Spot AI worker using Secrets Manager auth (default when `persistentAgyWorker` is unset).
+   * - `persistent`: wakes the dedicated Fargate+EFS persistent `agy` worker (default when `persistentAgyWorker` is set).
+   * - `self_hosted`: keeps tasks queued for a self-hosted `HIVEMIND_WORKER_MODE=delivery` worker to pull/claim.
+   */
+  agyDispatchMode?: AgyDispatchMode;
   /**
    * How long a task may stay `running` after its ECS task stopped before reconcile fails it. A worker reports
    * its hand-off just before it exits, and the verifier is launched right after, so a short gap is normal.
@@ -66,6 +75,7 @@ export interface DispatchResult {
 export class DeliveryOrchestrator {
   private readonly workRoot: string;
   private readonly now: () => number;
+  readonly agyDispatchMode: AgyDispatchMode;
 
   constructor(private readonly options: DeliveryOrchestratorOptions) {
     if (!options.github && !options.githubFactory) {
@@ -73,6 +83,7 @@ export class DeliveryOrchestrator {
     }
     this.workRoot = options.workRoot ?? tmpdir();
     this.now = options.now ?? Date.now;
+    this.agyDispatchMode = options.agyDispatchMode ?? (options.persistentAgyWorker ? 'persistent' : 'spot');
   }
 
   async evaluateSpotPlacement(
@@ -177,9 +188,9 @@ export class DeliveryOrchestrator {
     options?: { excludeRegions?: string[] },
   ): Promise<DispatchResult> {
     const current = await this.options.store.get(taskId);
-    if (current.provider === 'agy') {
+    if (current.provider === 'agy' && this.agyDispatchMode !== 'spot') {
       throw new DomainError(
-        'agy provider cannot be dispatched to ephemeral ECS Fargate Spot workers; use the persistent or self-hosted agy worker to pull/claim this task',
+        'agy provider cannot be dispatched to ephemeral ECS Fargate Spot workers in non-spot mode; use the persistent or self-hosted agy worker to pull/claim this task',
         409,
       );
     }
@@ -306,22 +317,24 @@ export class DeliveryOrchestrator {
 
     if (updated.status === 'queued') {
       // Persistent or self-hosted agy tasks wait in `queued` to claim the next Ralph loop iteration.
-      if (updated.provider === 'agy') {
-        const woken = await this.wakePersistentAgyWorker(taskId, signal).catch((error) => {
-          console.error(
-            `Persistent agy worker wake failed on retry for ${taskId}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-          return null;
-        });
-        if (woken) {
-          console.log(
-            JSON.stringify({
-              event: 'hivemind.delivery.persistent_agy_woken',
-              taskId,
-              action: woken.action,
-              ecsTaskArn: woken.taskArn,
-            }),
-          );
+      if (updated.provider === 'agy' && this.agyDispatchMode !== 'spot') {
+        if (this.agyDispatchMode === 'persistent') {
+          const woken = await this.wakePersistentAgyWorker(taskId, signal).catch((error) => {
+            console.error(
+              `Persistent agy worker wake failed on retry for ${taskId}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return null;
+          });
+          if (woken) {
+            console.log(
+              JSON.stringify({
+                event: 'hivemind.delivery.persistent_agy_woken',
+                taskId,
+                action: woken.action,
+                ecsTaskArn: woken.taskArn,
+              }),
+            );
+          }
         }
         return { task: updated };
       }

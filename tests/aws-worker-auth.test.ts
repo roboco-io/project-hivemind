@@ -43,6 +43,54 @@ test('materializeProviderAuth isolates codex/claude credentials with 0700/0600 m
     await claudeAuth.cleanup();
     assert.equal(existsSync(claudeAuth.env.CLAUDE_CONFIG_DIR!), false);
 
+    // Antigravity (agy) materializes both the unified OAuth token JSON and 0-byte -session marker with 0700/0600 modes.
+    const agyBundle = JSON.stringify({
+      agy: {
+        oauthTokenJson: JSON.stringify({
+          token: {
+            access_token: 'ya29.agy-access-secret-token-123456',
+            token_type: 'Bearer',
+            refresh_token: '1//0eAgyRefreshSecretToken654321',
+            expiry: '2026-12-31T00:00:00Z',
+          },
+          unified: true,
+        }),
+        model: 'gemini-3-pro',
+      },
+    });
+    const agyAuth = await materializeProviderAuth('agy', agyBundle, root);
+    assert.ok(agyAuth.env.HOME);
+    assert.equal(agyAuth.env.USERPROFILE, agyAuth.env.HOME);
+    assert.equal(agyAuth.model, 'gemini-3-pro');
+    const agyCliDir = join(agyAuth.env.HOME!, '.gemini', 'antigravity-cli');
+    const agyTokenFile = join(agyCliDir, 'antigravity-oauth-token-unified');
+    const agySessionFile = join(agyCliDir, 'antigravity-oauth-token-unified-session');
+    assert.equal(statSync(agyAuth.env.HOME!).mode & 0o777, 0o700);
+    assert.equal(statSync(agyCliDir).mode & 0o777, 0o700);
+    assert.equal(statSync(agyTokenFile).mode & 0o777, 0o600);
+    assert.equal(statSync(agySessionFile).mode & 0o777, 0o600);
+    assert.equal(readFileSync(agySessionFile, 'utf8'), '');
+    assert.match(readFileSync(agyTokenFile, 'utf8'), /ya29\.agy-access-secret-token-123456/);
+
+    const agyScrubbed = redactWorkerOutput(
+      'err ya29.agy-access-secret-token-123456 and 1//0eAgyRefreshSecretToken654321',
+      agyAuth.redactSecrets,
+    );
+    assert.ok(!agyScrubbed.includes('ya29.agy-access-secret-token-123456'));
+    assert.ok(!agyScrubbed.includes('1//0eAgyRefreshSecretToken654321'));
+
+    await agyAuth.cleanup();
+    assert.equal(existsSync(agyAuth.env.HOME!), false);
+
+    await assert.rejects(
+      () => materializeProviderAuth('agy', JSON.stringify({ agy: { oauthTokenJson: '{}' } }), root),
+      /refresh_token/,
+    );
+    await assert.rejects(
+      () => materializeProviderAuth('agy', JSON.stringify({ agy: { oauthTokenJson: 'not-json' } }), root),
+      /valid JSON/,
+    );
+
     // Explicitly rejects gemini or arbitrary providers inside secret payload.
     await assert.rejects(
       () => materializeProviderAuth('codex', JSON.stringify({ gemini: { oauthToken: 'forbidden' } }), root),

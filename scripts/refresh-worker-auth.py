@@ -10,10 +10,30 @@ import tempfile
 import uuid
 
 SECRET = "hivemind-runtime/model-subscription-auth"
+AGY_TOKEN_REL = Path(".gemini") / "antigravity-cli" / "antigravity-oauth-token-unified"
+AGY_LOGIN_DOCKER_CMD = (
+    'set -eu; '
+    'if command -v agy >/dev/null 2>&1; then exec agy login --no-browser; fi; '
+    'apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends ca-certificates curl tar gzip >/dev/null; '
+    'curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin >/dev/null; '
+    'exec /usr/local/bin/agy login --no-browser'
+)
+
+
+def _pick_agy_docker_image():
+    explicit = os.environ.get("HIVEMIND_AGY_LOGIN_IMAGE", "").strip()
+    if explicit:
+        return explicit, False
+    for candidate in ("hivemind-runtime-worker:latest",):
+        probe = subprocess.run(["docker", "image", "inspect", candidate], capture_output=True)
+        if probe.returncode == 0:
+            return candidate, True
+    return "node:24-slim", False
 
 
 def login(provider):
     with tempfile.TemporaryDirectory(prefix="hivemind-login-") as directory:
+        os.chmod(directory, 0o700)
         if provider == "codex":
             subprocess.run(["codex", "login", "-c", 'cli_auth_credentials_store="file"'],
                            env={**os.environ, "CODEX_HOME": directory}, check=True)
@@ -21,6 +41,30 @@ def login(provider):
             if not json.loads(auth).get("tokens", {}).get("refresh_token"):
                 raise ValueError("Codex login did not return refreshable credentials")
             return {"authJson": auth}
+        if provider == "agy":
+            if not sys.stdin.isatty():
+                raise ValueError("Antigravity (agy) login requires an interactive terminal")
+            use_docker = (not sys.platform.startswith("linux")) or os.environ.get("HIVEMIND_AGY_LOGIN_USE_DOCKER") == "1"
+            if use_docker:
+                image, has_agy = _pick_agy_docker_image()
+                mount_dir = os.path.realpath(directory)
+                cmd = ["docker", "run", "--rm", "-it", "-v", f"{mount_dir}:/home/node", "-e", "HOME=/home/node"]
+                if has_agy:
+                    cmd += [image, "agy", "login", "--no-browser"]
+                else:
+                    cmd += ["-u", "0", image, "sh", "-c", AGY_LOGIN_DOCKER_CMD]
+                subprocess.run(cmd, check=True)
+            else:
+                env = {**os.environ, "HOME": directory}
+                env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+                subprocess.run(["agy", "login", "--no-browser"], env=env, check=True)
+            token_path = Path(directory) / AGY_TOKEN_REL
+            if not token_path.is_file():
+                raise ValueError(f"Antigravity login did not create {AGY_TOKEN_REL}")
+            auth = token_path.read_text()
+            if not json.loads(auth).get("token", {}).get("refresh_token"):
+                raise ValueError("Antigravity login did not return refreshable credentials")
+            return {"oauthTokenJson": auth}
         if not sys.stdin.isatty():
             raise ValueError("Claude login requires an interactive terminal")
         subprocess.run(["claude", "setup-token"], env={**os.environ, "CLAUDE_CONFIG_DIR": directory}, check=True)
@@ -61,7 +105,7 @@ def rotate(provider, credentials, call=aws):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("provider", choices=["codex", "claude"])
+    parser.add_argument("provider", choices=["codex", "claude", "agy"])
     provider = parser.parse_args().provider
     try:
         rotate(provider, login(provider))

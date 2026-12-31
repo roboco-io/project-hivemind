@@ -35,7 +35,7 @@ RUN set -eu; \
   case "${AGY_BINARY_URL}" in \
     *.tar.gz|*.tgz) \
       tar -xzf "${tmp}/agy-dist" -C "${tmp}"; \
-      bin="$(find "${tmp}" -type f -name agy | head -n 1)"; \
+      bin="$(find "${tmp}" -type f \( -name agy -o -name antigravity \) | head -n 1)"; \
       test -n "${bin}"; \
       install -m 0755 "${bin}" /usr/local/bin/agy ;; \
     *) \

@@ -1,9 +1,10 @@
 import { controlFetch } from './control-fetch.js';
-import { buildModelUsageReport } from './model-usage.js';
+import { buildModelUsageReport, usageOutcome } from './model-usage.js';
 import { readFile } from 'node:fs/promises';
 import { setUpCollabWorkerOrFailSubtask } from './collab-worker-setup.js';
 import { join } from 'node:path';
 import type { DeliveryPreflightReport } from '../../../packages/contracts/src/delivery.js';
+import { invokeAgyCli } from '../../../packages/adapters/src/agy.js';
 import { createAwsS3ArtifactsPort } from '../../../packages/adapters/src/aws-s3-artifacts.js';
 import { createEcsTaskCredentialsProvider } from '../../../packages/adapters/src/aws-ecs-metadata-creds.js';
 import { createAwsSecretsManagerPort } from '../../../packages/adapters/src/aws-secrets-manager.js';
@@ -296,8 +297,8 @@ async function main(): Promise<void> {
   const secretsManager = createAwsSecretsManagerPort({ region, allowedRegions: [region], credentials });
 
   const spec = await fetchWorkerSpec(controlApiUrl, workerToken, taskId, runId);
-  if (spec.provider !== 'codex' && spec.provider !== 'claude') {
-    throw new Error('AWS worker supports only codex or claude providers');
+  if (spec.provider !== 'codex' && spec.provider !== 'claude' && spec.provider !== 'agy') {
+    throw new Error('AWS worker supports only codex, claude, or agy providers');
   }
 
   const secretString = await secretsManager.getSecretString(modelAuthSecretArn, AbortSignal.timeout(15_000));
@@ -349,11 +350,16 @@ async function main(): Promise<void> {
           const prompt = buildWorkerPrompt(spec, Boolean(ctx.restoredCheckpointPatch));
           const homeDir = join(ctx.workspacePath, '..', 'home');
           const lastMessageFile = join(ctx.workspacePath, '..', 'last-message.txt');
-          const baseEnv = processEnvironment(homeDir, spec.provider === 'codex' ? true : 'claude');
+          const baseEnv = processEnvironment(
+            homeDir,
+            spec.provider === 'codex' ? true : spec.provider === 'claude' ? 'claude' : 'agy',
+          );
           const cliBin =
             spec.provider === 'codex'
               ? process.env.HIVEMIND_CODEX_BIN ?? 'codex'
-              : process.env.HIVEMIND_CLAUDE_BIN ?? 'claude';
+              : spec.provider === 'claude'
+                ? process.env.HIVEMIND_CLAUDE_BIN ?? 'claude'
+                : process.env.HIVEMIND_AGY_BIN ?? 'agy';
           const { cmd, extraEnv } = buildWorkerCliCommand({
             provider: spec.provider,
             cliBin,
@@ -387,6 +393,47 @@ async function main(): Promise<void> {
           const configuredTimeout =
             spec.executionPolicy?.maxIterationDurationMs ??
             Number(process.env.HIVEMIND_AGENT_TIMEOUT_MS ?? '600000');
+
+          if (spec.provider === 'agy') {
+            const redactList = [...auth.redactSecrets, workerToken, agentToken].filter(Boolean);
+            const invoked = await invokeAgyCli({
+              agyCommand: cliBin,
+              cwd: ctx.workspacePath,
+              prompt,
+              signal: ctx.signal,
+              timeoutMs: configuredTimeout,
+              model: auth.model,
+              mode: 'accept-edits',
+              outputFormat: 'json',
+              sandbox: true,
+              home: auth.env.HOME ?? homeDir,
+              extraEnv: { ...extraEnv, ...agentAccess },
+              redactSecrets: redactList,
+            });
+            await reportModelUsage(controlApiUrl, workerToken, ctx.taskId, {
+              runId: ctx.runId,
+              iteration: ctx.iteration,
+              outcome: usageOutcome(invoked.evidence.status),
+              inputTokens: invoked.evidence.usage?.inputTokens ?? null,
+              cachedInputTokens: invoked.evidence.usage?.cachedInputTokens ?? null,
+              cacheWriteInputTokens: invoked.cacheWriteInputTokens,
+              outputTokens: invoked.evidence.usage?.outputTokens ?? null,
+              reasoningOutputTokens: invoked.reasoningOutputTokens,
+              source: invoked.evidence.usage ? 'agy_json' : 'unavailable',
+              durationMs: Math.max(0, Math.round(invoked.durationMs)),
+            }).catch((error) => console.error(`Model usage report failed: ${error instanceof Error ? error.message : String(error)}`));
+            if (invoked.evidence.status !== 'passed') {
+              const detail = redactWorkerOutput(
+                invoked.summary || invoked.evidence.stderr || `agy ${invoked.evidence.status}`,
+                redactList,
+              ).slice(-2500);
+              throw new Error(`agy CLI failed (${invoked.evidence.status}, exit ${invoked.evidence.exitCode ?? 'null'}): ${detail}`);
+            }
+            const summary = invoked.summary.trim() || `agy iteration ${ctx.iteration} completed.`;
+            return {
+              summary: redactWorkerOutput(summary, redactList).slice(0, 4000),
+            };
+          }
 
           const res = await runProcess(cmd, {
             cwd: ctx.workspacePath,

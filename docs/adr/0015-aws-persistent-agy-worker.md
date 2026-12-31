@@ -1,8 +1,18 @@
 # ADR-0015: AWS 영속 Antigravity (`agy`) 워커 — Fargate + 전용 KMS 암호화 EFS 액세스 포인트
 
-- **상태**: 채택 (2026-12-06, Issue #28)
-- **선행 결정**: [ADR-0008 AWS 단일 실행 경로](./0008-aws-single-path-and-verified-draft-pr.md), Issue #27 (`agy` 로컬·자체 호스팅 워커)
-- **관련 문서**: [Antigravity CLI 워커 안내](../agy-worker.md), [AWS Runtime CDK](../../infrastructure/aws-runtime/README.md)
+- <strong>상태</strong>: 개정됨 (2026-12-31, Issue #31 — 기본 AWS 실행 경로를 Secrets Manager + 일회성 Fargate Spot으로 전환; 영속 Fargate+EFS는 선택적 대안으로 유지)
+- <strong>선행 결정</strong>: [ADR-0008 AWS 단일 실행 경로](./0008-aws-single-path-and-verified-draft-pr.md), Issue #27 (<code>agy</code> 로컬·자체 호스팅 워커)
+- <strong>관련 문서</strong>: [Antigravity CLI 워커 안내](../agy-worker.md), [AWS Runtime CDK](../../infrastructure/aws-runtime/README.md)
+
+## 개정 (2026-12-31, Issue #31)
+
+2026-12-14 Linux <code>arm64</code> 헤드리스 컨테이너 실측(<code>agy</code> v1.5.30)에서 아래 사실을 확인했다.
+
+1. <code>agy login --no-browser</code>는 <code>~/.gemini/antigravity-cli/antigravity-oauth-token-unified</code>와 0바이트 마커 파일 <code>antigravity-oauth-token-unified-session</code>을 생성한다. 두 파일을 새 일회성 컨테이너로 복사하면 <code>agy login --status</code>와 <code>agy -p</code>가 재로그인 없이 통과한다.
+2. 만료를 유도해 OAuth 갱신을 실행해도 Google OAuth <code>refresh_token</code>은 교체되지 않으며, 원본 스냅샷을 복사한 다른 컨테이너의 갱신·실행도 무효화되지 않는다.
+3. 본인 1인 단독 운영 환경에서 Secrets Manager 등록은 다중 사용자 공유가 아닌 암호화 보관 목적이다.
+
+이에 따라 기본 AWS 실행 경로는 <strong>Secrets Manager (<code>hivemind-runtime/model-subscription-auth</code>의 <code>agy</code> 키) + 기존 일회성 Fargate Spot AI 워커(<code>Dockerfile.worker</code>, <code>HIVEMIND_AGY_DISPATCH_MODE=spot</code>)</strong>로 전환한다. 운영자는 <code>make auth-agy</code>로 인증을 갱신한다. 기존 전용 KMS EFS 영속 워커(<code>HIVEMIND_AGY_DISPATCH_MODE=persistent</code>)와 자체 호스팅 워커(<code>HIVEMIND_AGY_DISPATCH_MODE=self_hosted</code>)는 선택적 모드로 유지하며, API 키·ADC·GCP 종량제 환경변수 차단은 그대로 유지한다.
 
 ## 배경
 

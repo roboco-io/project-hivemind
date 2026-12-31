@@ -2,12 +2,11 @@
 
 ## 허용 경계와 제외 범위
 
-- **허용 범위:** 워커 호스트에서 사용자가 직접 대화형/out-of-band(OOB) 로그인한 수정하지 않은 공식 `agy` 바이너리(v1.5.25 확인)를 비대화형 실행(`agy -p --output-format json|stream-json --mode ... --sandbox --disable-slash-commands [--model ...] [--conversation ...]`)으로 호출한다.
-- **명시적 제외·차단 범위:**
-  - `GEMINI_API_KEY`, `AGY_ADC_AUTH`, `GOOGLE_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS` 등 API 키/ADC 기반 인증 및 GCP/Enterprise 종량제 과금 경로는 지원하지 않으며, 어댑터의 `processEnvironment(..., 'agy')`가 자식 프로세스 환경에서 이를 전달하지 않는다.
-  - 소비자 OAuth 토큰을 `hivemind-runtime/model-subscription-auth`(Secrets Manager)에 추출·저장하거나 일회성 Fargate Spot 컨테이너로 복사하는 방식은 금지하며 `aws-worker-auth`, `aws-worker-policy`, `DeliveryOrchestrator.dispatchWorker`에서 코드 수준으로 거부한다.
-  - 금액은 임의로 환산하지 않고 `null`(미확정)로 유지하며 CLI가 보고한 토큰 사용량만 저장한다.
-  - AWS 영속 워커(Fargate + 전용 KMS 암호화 EFS 액세스 포인트 + 1회 SSM OOB 로그인)의 아키텍처 결정은 [ADR-0015](adr/0015-aws-persistent-agy-worker.md)를 따른다.
+- <strong>허용 범위:</strong> 수정하지 않은 공식 <code>agy</code> 바이너리(v1.5.30 확인)를 비대화형 실행(<code>agy -p --output-format json|stream-json --mode ... --sandbox --disable-slash-commands [--model ...] [--conversation ...]</code>)으로 호출한다.
+- <strong>명시적 제외·차단 범위:</strong>
+  - <code>GEMINI_API_KEY</code>, <code>AGY_ADC_AUTH</code>, <code>GOOGLE_API_KEY</code>, <code>GOOGLE_APPLICATION_CREDENTIALS</code> 등 API 키/ADC 기반 인증 및 GCP/Enterprise 종량제 과금 경로는 지원하지 않으며, 어댑터의 <code>processEnvironment(..., 'agy')</code>와 <code>assertNoForbiddenAgyBillingEnv</code>가 이를 차단한다.
+  - 금액은 임의로 환산하지 않고 <code>null</code>(미확정)로 유지하며 CLI가 보고한 토큰 사용량만 저장한다.
+  - 기본 AWS 실행 경로는 Issue #31 실측에 따라 <strong>Secrets Manager (<code>hivemind-runtime/model-subscription-auth</code>의 <code>agy</code> 키) + 일회성 Fargate Spot AI 워커</strong>다(<code>make auth-agy</code>로 갱신). 영속 Fargate+EFS(<code>HIVEMIND_AGY_DISPATCH_MODE=persistent</code>) 및 자체 호스팅 pull/claim(<code>HIVEMIND_AGY_DISPATCH_MODE=self_hosted</code>) 모드는 선택적으로 유지한다([ADR-0015](adr/0015-aws-persistent-agy-worker.md)).
 
 ## 1. 로컬 작업 워커 (`/api/tasks/*`)
 

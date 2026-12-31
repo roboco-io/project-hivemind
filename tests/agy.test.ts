@@ -266,27 +266,40 @@ test('Antigravity (agy) enforces out-of-scope auth boundaries: blocks GEMINI_API
   assert.ok(!scrubbed.includes('my-secret-key'));
   assert.ok(!scrubbed.includes('adc-secret'));
 
-  // Secrets Manager sealed auth bundle & ECS Fargate Spot must reject agy!
-  assert.throws(() => parseSealedModelAuthBundle(JSON.stringify({ agy: { oauthToken: 'forbidden' } })), /Unsupported provider/);
+  // Secrets Manager sealed auth bundle & ECS Fargate Spot support agy while still rejecting unknown keys.
+  assert.deepEqual(
+    parseSealedModelAuthBundle(JSON.stringify({ agy: { oauthTokenJson: '{"token":{"refresh_token":"1//test"}}' } })),
+    { agy: { oauthTokenJson: '{"token":{"refresh_token":"1//test"}}' } },
+  );
+  assert.throws(() => parseSealedModelAuthBundle(JSON.stringify({ gemini: { oauthToken: 'forbidden' } })), /Unsupported provider/);
   const root = mkdtempSync(join(tmpdir(), 'hivemind-agy-auth-'));
   try {
     await assert.rejects(
       () => materializeProviderAuth('agy', JSON.stringify({ codex: { apiKey: 'k' } }), root),
-      /codex or claude/i,
+      /missing agy credentials/i,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  assert.throws(
-    () =>
-      buildWorkerCliCommand({
-        provider: 'agy',
-        cliBin: 'agy',
-        workspacePath: '/tmp/ws',
-        lastMessageFile: '/tmp/last.txt',
-      }),
-    /self-hosted agy/i,
-  );
+  const agyWorkerCmd = buildWorkerCliCommand({
+    provider: 'agy',
+    cliBin: '/usr/local/bin/agy',
+    workspacePath: '/tmp/ws',
+    lastMessageFile: '/tmp/last.txt',
+    model: 'gemini-3-pro',
+  });
+  assert.deepEqual(agyWorkerCmd.cmd, [
+    '/usr/local/bin/agy',
+    '-p',
+    '--output-format',
+    'json',
+    '--mode',
+    'accept-edits',
+    '--sandbox',
+    '--disable-slash-commands',
+    '--model',
+    'gemini-3-pro',
+  ]);
 });
 
 test('loadWorkerSettings supports HIVEMIND_PROVIDER=agy for local and self-hosted delivery modes', () => {

@@ -249,17 +249,19 @@ export function registerDeliveryRoutes(app: FastifyInstance, options: DeliveryAp
           : `[자동 승인 · 정책 ${decision.policyVersion}] ${decision.summary}`;
         updated = await store.approve(task.id, request.body.approvalFingerprint, reason);
         if (orchestrator && updated.bundle?.s3Key) {
-          if (updated.provider === 'agy') {
-            const woken = await orchestrator.wakePersistentAgyWorker(updated.id, AbortSignal.timeout(30_000));
-            if (woken) {
-              console.log(
-                JSON.stringify({
-                  event: 'hivemind.delivery.persistent_agy_woken',
-                  taskId: updated.id,
-                  action: woken.action,
-                  ecsTaskArn: woken.taskArn,
-                }),
-              );
+          if (updated.provider === 'agy' && orchestrator.agyDispatchMode !== 'spot') {
+            if (orchestrator.agyDispatchMode === 'persistent') {
+              const woken = await orchestrator.wakePersistentAgyWorker(updated.id, AbortSignal.timeout(30_000));
+              if (woken) {
+                console.log(
+                  JSON.stringify({
+                    event: 'hivemind.delivery.persistent_agy_woken',
+                    taskId: updated.id,
+                    action: woken.action,
+                    ecsTaskArn: woken.taskArn,
+                  }),
+                );
+              }
             }
           } else {
             const dispatched = await orchestrator.dispatchWorker(updated.id, AbortSignal.timeout(30_000));
@@ -298,17 +300,19 @@ export function registerDeliveryRoutes(app: FastifyInstance, options: DeliveryAp
         }),
       );
       if (orchestrator && approved.bundle?.s3Key) {
-        if (approved.provider === 'agy') {
-          const woken = await orchestrator.wakePersistentAgyWorker(approved.id, AbortSignal.timeout(30_000));
-          if (woken) {
-            console.log(
-              JSON.stringify({
-                event: 'hivemind.delivery.persistent_agy_woken',
-                taskId: approved.id,
-                action: woken.action,
-                ecsTaskArn: woken.taskArn,
-              }),
-            );
+        if (approved.provider === 'agy' && orchestrator.agyDispatchMode !== 'spot') {
+          if (orchestrator.agyDispatchMode === 'persistent') {
+            const woken = await orchestrator.wakePersistentAgyWorker(approved.id, AbortSignal.timeout(30_000));
+            if (woken) {
+              console.log(
+                JSON.stringify({
+                  event: 'hivemind.delivery.persistent_agy_woken',
+                  taskId: approved.id,
+                  action: woken.action,
+                  ecsTaskArn: woken.taskArn,
+                }),
+              );
+            }
           }
           return store.get(approved.id);
         }

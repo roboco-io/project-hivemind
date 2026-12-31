@@ -14,6 +14,10 @@ export interface SealedModelAuthBundle {
     credentialsJson?: string;
     model?: string;
   };
+  agy?: {
+    oauthTokenJson?: string;
+    model?: string;
+  };
 }
 
 export interface MaterializedProviderAuth {
@@ -73,7 +77,7 @@ export function parseSealedModelAuthBundle(secretString: string): SealedModelAut
   }
   const obj = parsed as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (key !== 'codex' && key !== 'claude') {
+    if (key !== 'codex' && key !== 'claude' && key !== 'agy') {
       throw new Error(`Unsupported provider in ModelSubscriptionAuthSecret: ${key}`);
     }
   }
@@ -85,8 +89,8 @@ export async function materializeProviderAuth(
   secretString: string,
   authRoot: string,
 ): Promise<MaterializedProviderAuth> {
-  if (provider !== 'codex' && provider !== 'claude') {
-    throw new Error('AWS Fargate worker supports only codex or claude providers; agy must run on a locally logged-in self-hosted worker');
+  if (provider !== 'codex' && provider !== 'claude' && provider !== 'agy') {
+    throw new Error(`Unsupported AWS Fargate worker provider: ${String(provider)}`);
   }
   const bundle = parseSealedModelAuthBundle(secretString);
   await mkdir(authRoot, { recursive: true, mode: 0o700 });
@@ -115,7 +119,7 @@ export async function materializeProviderAuth(
         secrets.add(codex.apiKey);
       }
       if (codex.model?.trim()) model = codex.model.trim();
-    } else {
+    } else if (provider === 'claude') {
       const claude = bundle.claude;
       if (!claude || (!claude.oauthToken && !claude.apiKey && !claude.credentialsJson)) {
         throw new Error('ModelSubscriptionAuthSecret is missing claude credentials');
@@ -136,6 +140,36 @@ export async function materializeProviderAuth(
         collectSecretsFromJson(claude.credentialsJson, secrets);
       }
       if (claude.model?.trim()) model = claude.model.trim();
+    } else {
+      const agy = bundle.agy;
+      if (!agy || !agy.oauthTokenJson?.trim()) {
+        throw new Error('ModelSubscriptionAuthSecret is missing agy credentials');
+      }
+      let parsedToken: { token?: { refresh_token?: unknown } } | null = null;
+      try {
+        parsedToken = JSON.parse(agy.oauthTokenJson) as { token?: { refresh_token?: unknown } };
+      } catch {
+        throw new Error('ModelSubscriptionAuthSecret agy.oauthTokenJson must be valid JSON');
+      }
+      if (typeof parsedToken?.token?.refresh_token !== 'string' || !parsedToken.token.refresh_token.trim()) {
+        throw new Error('ModelSubscriptionAuthSecret agy.oauthTokenJson is missing token.refresh_token');
+      }
+      const geminiDir = join(dir, '.gemini');
+      const cliDir = join(geminiDir, 'antigravity-cli');
+      await mkdir(cliDir, { recursive: true, mode: 0o700 });
+      await chmod(geminiDir, 0o700);
+      await chmod(cliDir, 0o700);
+      const tokenPath = join(cliDir, 'antigravity-oauth-token-unified');
+      const sessionPath = join(cliDir, 'antigravity-oauth-token-unified-session');
+      await writeFile(tokenPath, agy.oauthTokenJson, { encoding: 'utf8', mode: 0o600 });
+      await chmod(tokenPath, 0o600);
+      // Official headless `agy` requires the companion 0-byte `-session` marker file to recognize the token store.
+      await writeFile(sessionPath, '', { encoding: 'utf8', mode: 0o600 });
+      await chmod(sessionPath, 0o600);
+      collectSecretsFromJson(agy.oauthTokenJson, secrets);
+      env.HOME = dir;
+      env.USERPROFILE = dir;
+      if (agy.model?.trim()) model = agy.model.trim();
     }
   } catch (error) {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);

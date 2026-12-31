@@ -34,12 +34,15 @@ project-bootstrap: ## 새 호스트 프로젝트 등록·전용 토큰 발급·�
 		HIVEMIND_API_URL="http://127.0.0.1:$(HIVEMIND_LOCAL_PORT)" \
 		node --import ./infrastructure/aws-runtime/node_modules/tsx/dist/loader.mjs scripts/project-bootstrap.ts $(ARGS)
 
-.PHONY: auth-codex auth-claude
+.PHONY: auth-codex auth-claude auth-agy
 auth-codex: ## 공유 워커 Codex 인증 갱신
 	@AWS_PROFILE="$(AWS_PROFILE)" HIVEMIND_AWS_REGION="$(HIVEMIND_AWS_REGION)" python3 scripts/refresh-worker-auth.py codex
 
 auth-claude: ## 공유 워커 Claude 인증 갱신
 	@AWS_PROFILE="$(AWS_PROFILE)" HIVEMIND_AWS_REGION="$(HIVEMIND_AWS_REGION)" python3 scripts/refresh-worker-auth.py claude
+
+auth-agy: ## 공유 워커 Antigravity(agy) 인증 갱신
+	@AWS_PROFILE="$(AWS_PROFILE)" HIVEMIND_AWS_REGION="$(HIVEMIND_AWS_REGION)" python3 scripts/refresh-worker-auth.py agy
 
 operator-token: ## AWS 운영자 토큰을 화면 출력 없이 클립보드에 복사
 	@set -euo pipefail; \

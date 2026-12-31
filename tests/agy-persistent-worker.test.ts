@@ -361,6 +361,7 @@ setInterval(() => {}, 1000);
           s3,
           ecs: { async launchWorkload() { return { taskArn: 'arn:t/unused' }; }, async stop() {} },
           github: { async publishDraftPr() { throw new Error('unused'); } },
+          agyDispatchMode: 'self_hosted',
         }),
     });
     try {

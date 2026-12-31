@@ -165,6 +165,7 @@ test('self-hosted agy SW delivery E2E: pull/claim over HTTP relay -> Ralph fail/
             async stop() {},
           },
           github,
+          agyDispatchMode: 'self_hosted',
           workRoot: root,
         });
         return orchestratorRef;
@@ -394,6 +395,7 @@ test('self-hosted delivery API enforces claim contention, lease expiry, cancella
             throw new Error('not called');
           },
         },
+        agyDispatchMode: 'self_hosted',
       }),
   });
 
@@ -610,6 +612,7 @@ test('self-hosted delivery worker reports redacted auth failure, aborts on cance
           s3,
           ecs: { async launchWorkload() { return { taskArn: 'arn:aws:ecs:ap-northeast-2:1:task/c/v' }; }, async stop() {} },
           github: { async publishDraftPr() { throw new Error('unused'); } },
+          agyDispatchMode: 'self_hosted',
         }),
     });
 
@@ -785,6 +788,128 @@ setInterval(() => {}, 1000);
         await mcpClient.close();
         await mcpServer.close();
       }
+    } finally {
+      await app.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('default spot mode dispatches agy delivery tasks to ephemeral ECS Fargate Spot on approve and verification retry (Issue #31)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hivemind-agy-spot-'));
+  const signal = AbortSignal.timeout(30_000);
+  try {
+    const { s3 } = makeMemoryS3();
+    const ecsLaunches: LaunchEcsWorkloadInput[] = [];
+    const repoPath = join(root, 'repo');
+    mkdirSync(join(repoPath, 'tests'), { recursive: true });
+    gitExec(repoPath, ['init', '-b', 'main']);
+    writeFileSync(join(repoPath, 'tests/acceptance.test.mjs'), 'process.exit(0);\n', 'utf8');
+    gitExec(repoPath, ['add', '--all']);
+    gitExec(repoPath, ['commit', '-m', 'base']);
+    const baseCommit = gitExec(repoPath, ['rev-parse', 'HEAD']);
+    const localBundle = join(root, 'pinned.bundle');
+    const manifest = await createPinnedGitBundle(repoPath, baseCommit, localBundle, signal);
+    const bundleS3Key = `bundles/${baseCommit}.bundle`;
+    await s3.putObject(bundleS3Key, readFileSync(localBundle), 'application/octet-stream');
+    const acceptance = await captureAcceptanceTestSpec(
+      repoPath,
+      baseCommit,
+      ['tests/acceptance.test.mjs'],
+      [process.execPath, 'tests/acceptance.test.mjs'],
+      signal,
+    );
+
+    const app = buildApp({
+      operatorToken: OP_TOKEN,
+      workerToken: WK_TOKEN,
+      deliveryOrchestratorFactory: (store) =>
+        new DeliveryOrchestrator({
+          store,
+          s3,
+          ecs: {
+            async launchWorkload(input) {
+              ecsLaunches.push(input);
+              return { taskArn: `arn:aws:ecs:ap-northeast-2:123456789012:task/hivemind/${input.kind}-${ecsLaunches.length}` };
+            },
+            async stop() {},
+          },
+          github: {
+            async publishDraftPr() {
+              throw new Error('not called in dispatch test');
+            },
+          },
+          workRoot: root,
+        }),
+    });
+
+    try {
+      const createRes = await app.inject({
+        method: 'POST',
+        url: '/api/delivery/tasks',
+        headers: { authorization: `Bearer ${OP_TOKEN}` },
+        payload: {
+          title: 'Spot agy task',
+          instructions: 'Run on ephemeral Fargate Spot',
+          provider: 'agy',
+          maxIterations: 2,
+          budgetMicros: 0,
+          acceptance,
+          delivery: {
+            mode: 'draft_pr',
+            repository: 'roboco-io/project-hivemind',
+            baseBranch: 'main',
+            branchPrefix: 'hivemind/',
+            autoMerge: false,
+          },
+          bundle: { ...manifest, s3Key: bundleS3Key },
+        },
+      });
+      assert.equal(createRes.statusCode, 201);
+      const created = createRes.json();
+
+      const approveRes = await app.inject({
+        method: 'POST',
+        url: `/api/delivery/tasks/${created.id}/approve`,
+        headers: { authorization: `Bearer ${OP_TOKEN}` },
+        payload: { approvalFingerprint: created.approvalFingerprint, reason: 'Approve for Spot agy' },
+      });
+      assert.equal(approveRes.statusCode, 200);
+      const approved = approveRes.json();
+      assert.equal(approved.status, 'running');
+      assert.equal(approved.currentIteration, 1);
+      assert.equal(ecsLaunches.length, 1);
+      assert.equal(ecsLaunches[0]!.kind, 'worker');
+      assert.equal(ecsLaunches[0]!.taskId, created.id);
+
+      // Failed verification on iteration 1 automatically dispatches iteration 2 to Fargate Spot.
+      const verifyFailRes = await app.inject({
+        method: 'POST',
+        url: `/api/delivery/tasks/${created.id}/verify`,
+        headers: { authorization: `Bearer ${WK_TOKEN}` },
+        payload: {
+          runId: approved.activeRunId,
+          iteration: 1,
+          baseCommit,
+          acceptanceTestDigest: acceptance.digest,
+          verifiedTreeHash: baseCommit,
+          patchSha256: 'a'.repeat(64),
+          checksPassed: false,
+          acceptancePathsUnmodified: true,
+          durationMs: 100,
+          exitCode: 1,
+          summary: 'iter 1 failed',
+          verifiedAt: new Date().toISOString(),
+        },
+      });
+      assert.equal(verifyFailRes.statusCode, 200);
+      const retried = verifyFailRes.json();
+      assert.equal(retried.status, 'running');
+      assert.equal(retried.currentIteration, 2);
+      assert.equal(ecsLaunches.length, 2);
+      assert.equal(ecsLaunches[1]!.kind, 'worker');
+      assert.equal(ecsLaunches[1]!.iteration, 2);
     } finally {
       await app.close();
     }

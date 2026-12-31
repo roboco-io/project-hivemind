@@ -182,6 +182,14 @@ function createAwsDeliveryOrchestratorFactory(port: number, extraRedactSecrets: 
         })
       : undefined;
 
+  const rawAgyDispatchMode = process.env.HIVEMIND_AGY_DISPATCH_MODE?.trim();
+  const agyDispatchMode =
+    rawAgyDispatchMode === 'spot' || rawAgyDispatchMode === 'persistent' || rawAgyDispatchMode === 'self_hosted'
+      ? rawAgyDispatchMode
+      : persistentAgyWorker
+        ? 'persistent'
+        : 'spot';
+
   console.log(
     JSON.stringify({
       event: 'hivemind.control_plane.aws_orchestrator_enabled',
@@ -190,6 +198,7 @@ function createAwsDeliveryOrchestratorFactory(port: number, extraRedactSecrets: 
       bucket,
       controlApiUrl,
       assignPublicIp,
+      agyDispatchMode,
       persistentAgyWorkerEnabled: Boolean(persistentAgyWorker),
     }),
   );
@@ -199,6 +208,7 @@ function createAwsDeliveryOrchestratorFactory(port: number, extraRedactSecrets: 
       store,
       s3,
       ecs,
+      agyDispatchMode,
       ...(persistentAgyWorker ? { persistentAgyWorker } : {}),
       ...(notifications ? { notify: (kind: 'auto_merge_refused' | 'auto_merge_conflict', subject: string, message: string) => notifications.sendQuietly(kind, subject, message) } : {}),
       onAutoMergeRefused: async (task, reason) => { await autonomyHooks.onAutoMergeRefused?.(task, reason); },

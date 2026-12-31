@@ -3,6 +3,7 @@ import type {
   DeliveryProvider,
   WorkerExecutionPolicy,
 } from '../../../packages/contracts/src/delivery.js';
+import { buildAgyCommand } from '../../../packages/adapters/src/agy.js';
 import { runExecutable } from '../../../packages/adapters/src/process.js';
 
 export interface WorkerPromptSpec {
@@ -117,7 +118,16 @@ export function buildWorkerCliCommand(options: {
   };
 
   if (options.provider === 'agy') {
-    throw new Error('agy cannot run inside an ephemeral ECS Fargate worker; use the self-hosted agy delivery worker');
+    return {
+      cmd: buildAgyCommand({
+        agyCommand: options.cliBin,
+        mode: 'accept-edits',
+        outputFormat: 'json',
+        sandbox: true,
+        model: options.model,
+      }),
+      extraEnv,
+    };
   }
 
   if (options.provider === 'codex') {
