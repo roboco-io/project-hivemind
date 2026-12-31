@@ -100,6 +100,7 @@ export function buildAgyCommand(options: {
   sandbox?: boolean;
   model?: string;
   conversationId?: string;
+  prompt?: string;
 }): string[] {
   const mode = options.mode ?? 'accept-edits';
   if (!VALID_MODES.has(mode)) throw new Error(`Invalid agy mode: ${String(mode)}`);
@@ -110,7 +111,6 @@ export function buildAgyCommand(options: {
   }
   const command = [
     options.agyCommand ?? 'agy',
-    '-p',
     '--output-format',
     outputFormat,
     '--mode',
@@ -120,6 +120,10 @@ export function buildAgyCommand(options: {
   ];
   if (options.model) command.push('--model', options.model);
   if (options.conversationId) command.push('--conversation', options.conversationId);
+  // Official `agy -p` takes the prompt as its flag value; attaching via `-p=<prompt>` prevents
+  // flag-swallowing (e.g. `-p --output-format`) and safely handles prompts starting with `-`.
+  if (options.prompt !== undefined) command.push(`-p=${options.prompt}`);
+  else command.push('-p');
   return command;
 }
 
@@ -304,6 +308,7 @@ export async function invokeAgyCli(options: AgyCliInvocationOptions): Promise<Ag
     sandbox: options.sandbox,
     model: options.model,
     conversationId: options.conversationId,
+    prompt: options.prompt,
   });
   const env: NodeJS.ProcessEnv = {
     ...processEnvironment(options.home ?? process.env.HOME ?? homedir(), 'agy'),
@@ -420,7 +425,6 @@ export async function invokeAgyCli(options: AgyCliInvocationOptions): Promise<Ag
         cwd: options.cwd,
         signal: childSignal,
         timeoutMs: options.timeoutMs ?? 600_000,
-        input: options.prompt,
         env,
         maxOutputBytes: 1_000_000,
         onStdout: (chunk) => consume(decoder.write(chunk)),
@@ -513,7 +517,6 @@ export async function invokeAgyCli(options: AgyCliInvocationOptions): Promise<Ag
       cwd: options.cwd,
       signal: childSignal,
       timeoutMs: options.timeoutMs ?? 600_000,
-      input: options.prompt,
       env,
       maxOutputBytes: 1_000_000,
       onStderr: watchStderrForAuthPrompt,

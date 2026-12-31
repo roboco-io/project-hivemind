@@ -77,7 +77,7 @@ const jsonSuccess = {
 const successScript = `
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-if (!args.includes('-p') || !args.includes('--sandbox') || !args.includes('--disable-slash-commands')) process.exit(7);
+if (!args.some(a => a.startsWith('-p=')) || !args.includes('--sandbox') || !args.includes('--disable-slash-commands')) process.exit(7);
 if (args[args.indexOf('--output-format') + 1] !== 'json') process.exit(8);
 if (args[args.indexOf('--mode') + 1] !== 'accept-edits') process.exit(9);
 if (args.some(a => a.includes('dangerously'))) process.exit(10);
@@ -198,7 +198,7 @@ test('Antigravity (agy) timeout keeps partial diff and cancellation aborts clean
     const f = fixture("require('node:fs').writeFileSync('value.txt', 'partial-agy\\n'); setInterval(() => {}, 1000)");
     const controller = new AbortController();
     try {
-      const pending = createAgyAdapter({ ...f.options, timeoutMs: aborted ? 5000 : 1200 }).execute(f.task, controller.signal);
+      const pending = createAgyAdapter({ ...f.options, timeoutMs: aborted ? 5000 : 2500 }).execute(f.task, controller.signal);
       if (aborted) {
         setTimeout(() => controller.abort(new Error('operator cancelled agy')), 180);
         await assert.rejects(pending, /operator cancelled agy/);
@@ -290,7 +290,6 @@ test('Antigravity (agy) enforces out-of-scope auth boundaries: blocks GEMINI_API
   });
   assert.deepEqual(agyWorkerCmd.cmd, [
     '/usr/local/bin/agy',
-    '-p',
     '--output-format',
     'json',
     '--mode',
@@ -299,7 +298,11 @@ test('Antigravity (agy) enforces out-of-scope auth boundaries: blocks GEMINI_API
     '--disable-slash-commands',
     '--model',
     'gemini-3-pro',
+    '-p',
   ]);
+  const agyWithPrompt = buildAgyCommand({ prompt: '-leading-dash\nhello' });
+  assert.equal(agyWithPrompt.at(-1), '-p=-leading-dash\nhello');
+  assert.equal(agyWithPrompt[1], '--output-format');
 });
 
 test('loadWorkerSettings supports HIVEMIND_PROVIDER=agy for local and self-hosted delivery modes', () => {
